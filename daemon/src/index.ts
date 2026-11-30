@@ -11,7 +11,7 @@ import { backfillMissing, syncCurrentSessions, syncMessages } from "./messages";
 import { startSubscription, type BusEvent } from "./subscribe";
 import { downloadSession, linkSession, listShared, listShares, shareSession, syncShared, uploadSession } from "./rawsync";
 import { queueNotice } from "./notice";
-import { checkboxPick, dumpTab, listVersions, pullVersion, pushTabs, syncOneTab } from "./handoff";
+import { checkboxPick, dumpTab, listVersions, pullVersion, pushTabs, radioPick, syncOneTab } from "./handoff";
 import {
     countAll,
     countNewer,
@@ -321,6 +321,60 @@ async function onShare(arg?: string): Promise<void> {
 }
 
 // 공유 세션에 이 기기를 연동하고, 최초 전체 다운로드/적용까지 수행.
+// 링크할 세션이 이 PC에서 무엇을 쓸지 고른다. 단일 선택 UI.
+// 자동 판정은 하지 않는다. 이미 있는 폴더도 메뉴의 한 항목으로 보여준다.
+type FolderChoice =
+    | { kind: "folder"; directory: string }
+    | { kind: "global" }
+    | { kind: "defer" }
+    | { kind: "skip" };
+
+async function chooseFolder(title: string, currentDir: string | null, prompt: string): Promise<FolderChoice> {
+    const keep = currentDir && isDir(currentDir) ? currentDir : null;
+    for (;;) {
+        const labels: string[] = [];
+        const actions: string[] = [];
+        if (keep) {
+            labels.push(`Keep the current folder (${keep})`);
+            actions.push("keep");
+        }
+        labels.push("Choose a project folder…");
+        actions.push("choose");
+        labels.push("Clone the project first, then run link again");
+        actions.push("defer");
+        labels.push("Link without a project folder (global project)");
+        actions.push("global");
+        labels.push("Skip this session");
+        actions.push("skip");
+
+        console.log(`  What should ${title} use on this PC?`);
+        console.log("  up/down move · enter select");
+        const picked = await radioPick(labels, 0);
+        if (picked === null) {
+            return { kind: "skip" };
+        }
+        const action = actions[picked];
+        if (action === "keep" && keep) {
+            return { kind: "folder", directory: keep };
+        }
+        if (action === "choose") {
+            const pickedDir = await pickDirectory(keep, prompt);
+            if (!pickedDir || !isDir(pickedDir)) {
+                console.log("  No folder selected. Choose again.");
+                continue;
+            }
+            return { kind: "folder", directory: pickedDir };
+        }
+        if (action === "defer") {
+            return { kind: "defer" };
+        }
+        if (action === "global") {
+            return { kind: "global" };
+        }
+        return { kind: "skip" };
+    }
+}
+
 // link는 기기당 한 번이다. 그래서 이 시점에 프로젝트 폴더를 항상 확정한다.
 async function onLink(arg?: string, dirArg?: string): Promise<void> {
     await ensureAuth();
@@ -365,15 +419,15 @@ async function onLink(arg?: string, dirArg?: string): Promise<void> {
     console.log("");
     if (targets.length === 1) {
         console.log("This session is linked to one project folder on this PC.");
-        console.log("A folder picker opens next. That folder decides which project it belongs to.");
+        console.log("Next, choose what it should use here (folder, clone first, global, or skip).");
     } else {
-        console.log(`Linking ${targets.length} sessions. A folder picker opens for each one.`);
-        console.log("Each folder decides which project that session belongs to on this PC.");
+        console.log(`Linking ${targets.length} sessions. You choose what each one uses on this PC.`);
     }
     console.log("");
 
     const linked: { title: string; id: string; directory: string; applied: number }[] = [];
     const skipped: { title: string; id: string; reason: string }[] = [];
+    const deferred: { title: string; id: string; origin: string | null }[] = [];
     for (let index = 0; index < targets.length; index += 1) {
         const sessionId = targets[index];
         const share = shares.find((item) => item.sessionId === sessionId);
@@ -389,6 +443,9 @@ async function onLink(arg?: string, dirArg?: string): Promise<void> {
         if (currentDir) {
             console.log(`  current: ${currentDir}`);
         }
+        if (remoteDir && remoteDir !== currentDir) {
+            console.log(`  other PC: ${remoteDir}`);
+        }
 
         let directory: string | null = null;
         if (dirArg) {
@@ -399,20 +456,22 @@ async function onLink(arg?: string, dirArg?: string): Promise<void> {
             }
             directory = dirArg;
         } else if (process.stdin.isTTY) {
-            // 기본 위치: 지금 쓰는 폴더 → 원격 폴더 → 홈의 Projects
-            const start =
-                currentDir && isDir(currentDir) ? currentDir : remoteDir && isDir(remoteDir) ? remoteDir : null;
             const prompt =
                 targets.length > 1
                     ? `Pick a folder for ${title} (${index + 1}/${targets.length})`
                     : `Pick a folder for ${title}`;
-            const picked = await pickDirectory(start, prompt);
-            if (!picked || !isDir(picked)) {
-                console.log("  skipped: no folder selected.");
-                skipped.push({ title, id: sessionId, reason: "no folder selected" });
+            const choice = await chooseFolder(title, currentDir, prompt);
+            if (choice.kind === "skip") {
+                console.log("  skipped.");
+                skipped.push({ title, id: sessionId, reason: "skipped" });
                 continue;
             }
-            directory = picked;
+            if (choice.kind === "defer") {
+                console.log("  deferred: clone it on this PC, then link again.");
+                deferred.push({ title, id: sessionId, origin: remoteDir });
+                continue;
+            }
+            directory = choice.kind === "global" ? "/" : choice.directory;
         } else if (currentDir && isDir(currentDir)) {
             directory = currentDir;
         } else if (remoteDir && isDir(remoteDir)) {
@@ -422,7 +481,7 @@ async function onLink(arg?: string, dirArg?: string): Promise<void> {
             skipped.push({ title, id: sessionId, reason: "no folder selected" });
             continue;
         }
-        console.log(`  folder: ${directory}`);
+        console.log(`  folder: ${directory === "/" ? "(none — global project)" : directory}`);
 
         try {
             await linkSession(sessionId);
@@ -451,13 +510,24 @@ async function onLink(arg?: string, dirArg?: string): Promise<void> {
     if (linked.length > 0) {
         console.log(`Linked ${linked.length} session${linked.length === 1 ? "" : "s"}:`);
         for (const item of linked) {
-            console.log(`  ${item.title} → ${item.directory} (applied ${item.applied})`);
+            const where = item.directory === "/" ? "(global project)" : item.directory;
+            console.log(`  ${item.title} → ${where} (applied ${item.applied})`);
         }
     }
     if (skipped.length > 0) {
         console.log(`Skipped ${skipped.length} session${skipped.length === 1 ? "" : "s"}:`);
         for (const item of skipped) {
             console.log(`  ${item.title} (${item.reason})`);
+        }
+    }
+    if (deferred.length > 0) {
+        console.log(`Clone ${deferred.length === 1 ? "this project" : "these projects"} on this PC first, then link again:`);
+        for (const item of deferred) {
+            console.log(`  ${item.title}`);
+            if (item.origin) {
+                console.log(`    other PC: ${item.origin}`);
+            }
+            console.log(`    localagents link ${item.id}`);
         }
     }
     if (linked.length === 0) {
