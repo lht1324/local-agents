@@ -20,6 +20,7 @@ import {
     repoForDirectory,
     readSessionState,
     sessionExists,
+    setSessionProject,
     setTabDirectory,
 } from "./localdb";
 import { askTyped, isDir, pickDirectory } from "./sysdialog";
@@ -324,62 +325,145 @@ async function onShare(arg?: string): Promise<void> {
 async function onLink(arg?: string, dirArg?: string): Promise<void> {
     await ensureAuth();
     const shares = await listShares();
-    let sessionId = arg && arg.length > 0 ? arg : null;
-    if (sessionId && !shares.some((item) => item.sessionId === sessionId)) {
-        console.log(`${sessionId} is not a shared session.`);
+    if (shares.length === 0) {
+        console.log("no shared sessions. run `localagents share` on the other PC first.");
         return;
     }
-    if (!sessionId) {
-        if (shares.length === 0) {
-            console.log("no shared sessions. run `localagents share` on the other PC first.");
+    const labelOf = (item: { sessionId: string; title: string | null }): string =>
+        item.title ?? item.sessionId.slice(0, 12);
+
+    let targets: string[] = [];
+    if (arg && arg.length > 0) {
+        if (!shares.some((item) => item.sessionId === arg)) {
+            console.log(`${arg} is not a shared session.`);
             return;
         }
+        targets = [arg];
+    } else if (shares.length === 1) {
+        // 하나뿐이면 체크박스로 번거롭게 하지 않는다.
+        targets = [shares[0].sessionId];
+        console.log(`1 shared session: ${labelOf(shares[0])}`);
+    } else {
+        console.log(`Shared sessions: ${shares.length}`);
+        console.log("Choose the sessions to link to this PC.");
+        console.log("  space = select · enter = confirm · ctrl+c = cancel");
         const picked = await checkboxPick(
-            shares.map((item) => `${item.title ?? item.sessionId.slice(0, 12)} · ${item.sessionId}`),
+            shares.map((item) => `${labelOf(item)} · ${item.sessionId}`),
             [],
         );
         if (picked.length === 0) {
             console.log("Nothing picked.");
             return;
         }
-        sessionId = shares[picked[0]].sessionId;
+        targets = picked.map((index) => shares[index].sessionId);
     }
-    const remoteDir = shares.find((item) => item.sessionId === sessionId)?.directory ?? null;
-    const currentDir = readSessionState(sessionId)?.directory ?? null;
-    let directory: string | null = null;
-    if (dirArg) {
-        if (!isDir(dirArg)) {
-            console.log(`not a folder: ${dirArg}. nothing was linked.`);
-            return;
-        }
-        directory = dirArg;
-    } else if (process.stdin.isTTY) {
-        // 기본 위치: 지금 쓰는 폴더 → 원격 폴더 → 홈의 Projects
-        const start = currentDir && isDir(currentDir) ? currentDir : remoteDir && isDir(remoteDir) ? remoteDir : null;
-        const picked = await pickDirectory(start);
-        if (!picked || !isDir(picked)) {
-            console.log("no folder selected. nothing was linked.");
-            return;
-        }
-        directory = picked;
-    } else if (currentDir && isDir(currentDir)) {
-        directory = currentDir;
-    } else if (remoteDir && isDir(remoteDir)) {
-        directory = remoteDir;
-    } else {
-        console.log("no folder selected. nothing was linked.");
+    if (dirArg && targets.length !== 1) {
+        console.log("--dir can only be used when linking a single session.");
         return;
     }
-    await linkSession(sessionId);
-    const result = await downloadSession(
-        sessionId,
-        null,
-        1_000,
-        (done, total) => putCount(`linking ${sessionId.slice(0, 12)}`, done, total),
-        directory,
-    );
-    process.stdout.write("\n");
-    console.log(`linked ${sessionId.slice(0, 12)} — applied ${result.applied} messages.`);
+
+    console.log("");
+    if (targets.length === 1) {
+        console.log("This session is linked to one project folder on this PC.");
+        console.log("A folder picker opens next. That folder decides which project it belongs to.");
+    } else {
+        console.log(`Linking ${targets.length} sessions. A folder picker opens for each one.`);
+        console.log("Each folder decides which project that session belongs to on this PC.");
+    }
+    console.log("");
+
+    const linked: { title: string; id: string; directory: string; applied: number }[] = [];
+    const skipped: { title: string; id: string; reason: string }[] = [];
+    for (let index = 0; index < targets.length; index += 1) {
+        const sessionId = targets[index];
+        const share = shares.find((item) => item.sessionId === sessionId);
+        if (!share) {
+            continue;
+        }
+        const title = labelOf(share);
+        const position = targets.length > 1 ? `[${index + 1}/${targets.length}] ` : "";
+        console.log(`${position}${title}`);
+
+        const currentDir = readSessionState(sessionId)?.directory ?? null;
+        const remoteDir = share.directory ?? null;
+        if (currentDir) {
+            console.log(`  current: ${currentDir}`);
+        }
+
+        let directory: string | null = null;
+        if (dirArg) {
+            if (!isDir(dirArg)) {
+                console.log(`  skipped: not a folder (${dirArg}).`);
+                skipped.push({ title, id: sessionId, reason: `not a folder: ${dirArg}` });
+                continue;
+            }
+            directory = dirArg;
+        } else if (process.stdin.isTTY) {
+            // 기본 위치: 지금 쓰는 폴더 → 원격 폴더 → 홈의 Projects
+            const start =
+                currentDir && isDir(currentDir) ? currentDir : remoteDir && isDir(remoteDir) ? remoteDir : null;
+            const prompt =
+                targets.length > 1
+                    ? `Pick a folder for ${title} (${index + 1}/${targets.length})`
+                    : `Pick a folder for ${title}`;
+            const picked = await pickDirectory(start, prompt);
+            if (!picked || !isDir(picked)) {
+                console.log("  skipped: no folder selected.");
+                skipped.push({ title, id: sessionId, reason: "no folder selected" });
+                continue;
+            }
+            directory = picked;
+        } else if (currentDir && isDir(currentDir)) {
+            directory = currentDir;
+        } else if (remoteDir && isDir(remoteDir)) {
+            directory = remoteDir;
+        } else {
+            console.log("  skipped: no folder selected.");
+            skipped.push({ title, id: sessionId, reason: "no folder selected" });
+            continue;
+        }
+        console.log(`  folder: ${directory}`);
+
+        try {
+            await linkSession(sessionId);
+            const result = await downloadSession(
+                sessionId,
+                null,
+                1_000,
+                (done, total) => putCount(`${position}linking ${sessionId.slice(0, 12)}`, done, total),
+                directory,
+            );
+            process.stdout.write("\n");
+            // 이미 이 PC에 있던 세션이어도 고른 폴더로 프로젝트를 다시 맞춘다.
+            setSessionProject(sessionId, directory);
+            linked.push({ title, id: sessionId, directory, applied: result.applied });
+        } catch (error) {
+            process.stdout.write("\n");
+            const message = error instanceof Error ? error.message : String(error);
+            console.log(`  failed: ${message}`);
+            skipped.push({ title, id: sessionId, reason: message });
+        }
+        if (targets.length > 1) {
+            console.log("");
+        }
+    }
+
+    if (linked.length > 0) {
+        console.log(`Linked ${linked.length} session${linked.length === 1 ? "" : "s"}:`);
+        for (const item of linked) {
+            console.log(`  ${item.title} → ${item.directory} (applied ${item.applied})`);
+        }
+    }
+    if (skipped.length > 0) {
+        console.log(`Skipped ${skipped.length} session${skipped.length === 1 ? "" : "s"}:`);
+        for (const item of skipped) {
+            console.log(`  ${item.title} (${item.reason})`);
+        }
+    }
+    if (linked.length === 0) {
+        console.log("nothing was linked.");
+        return;
+    }
     const service = ensureService();
     console.log(service.message);
     console.log("open the session in OpenCode. if it is not listed, reopen the app.");

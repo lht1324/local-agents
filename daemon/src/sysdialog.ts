@@ -30,7 +30,7 @@ function isCanceled(error: unknown): boolean {
 }
 
 // macOS: 앞에 있는 앱에게 시키지 않고 Finder를 활성화한 뒤 직접 띄운다.
-function pickDarwin(start: string): PickResult | null {
+function pickDarwin(start: string, prompt: string): PickResult | null {
     try {
         const out = execFileSync(
             "osascript",
@@ -38,7 +38,7 @@ function pickDarwin(start: string): PickResult | null {
                 "-e",
                 'tell application "Finder" to activate',
                 "-e",
-                `POSIX path of (choose folder with prompt "Pick a folder" default location (POSIX file ${appleScriptString(start)}))`,
+                `POSIX path of (choose folder with prompt ${appleScriptString(prompt)} default location (POSIX file ${appleScriptString(start)}))`,
             ],
             { timeout: 120000, encoding: "utf8" },
         ).trim();
@@ -54,8 +54,8 @@ function pickDarwin(start: string): PickResult | null {
     }
 }
 
-function pickWindows(start: string): PickResult | null {
-    const ps = `Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.SelectedPath = '${start.replace(/'/g, "''")}'; if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }`;
+function pickWindows(start: string, prompt: string): PickResult | null {
+    const ps = `Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = '${prompt.replace(/'/g, "''")}'; $d.SelectedPath = '${start.replace(/'/g, "''")}'; if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }`;
     try {
         const out = execFileSync("powershell", ["-NoProfile", "-Command", ps], {
             timeout: 120000,
@@ -71,10 +71,10 @@ function pickWindows(start: string): PickResult | null {
     }
 }
 
-function pickLinux(start: string): PickResult | null {
+function pickLinux(start: string, prompt: string): PickResult | null {
     const candidates: string[][] = [
-        ["zenity", "--file-selection", "--directory", "--title=Pick a folder", `--filename=${start}/`],
-        ["kdialog", "--getexistingdirectory", start],
+        ["zenity", "--file-selection", "--directory", `--title=${prompt}`, "--text=Choose the project folder for this session.", `--filename=${start}/`],
+        ["kdialog", "--getexistingdirectory", start, "--title", prompt],
     ];
     for (const argv of candidates) {
         try {
@@ -97,13 +97,17 @@ function pickLinux(start: string): PickResult | null {
 
 // OS 기본 폴더 선택. 터미널이 띄우고 경로를 받아온다.
 // 취소하면 null, 도구를 못 쓰면 직접 입력으로 폴백한다.
-export async function pickDirectory(startDir?: string | null): Promise<string | null> {
+export async function pickDirectory(
+    startDir?: string | null,
+    prompt = "Pick a folder",
+): Promise<string | null> {
     if (!process.stdin.isTTY) {
         return null;
     }
     const start = startDir ?? join(homedir(), "Projects");
     const plat = platform();
-    const result = plat === "darwin" ? pickDarwin(start) : plat === "win32" ? pickWindows(start) : pickLinux(start);
+    const result =
+        plat === "darwin" ? pickDarwin(start, prompt) : plat === "win32" ? pickWindows(start, prompt) : pickLinux(start, prompt);
     if (result) {
         return result.path;
     }

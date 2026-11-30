@@ -1,7 +1,8 @@
-import { execSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { execFileSync, execSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { createHash } from "node:crypto";
 import { openSqlite, type SqliteDatabase } from "./sqlite";
 import type { ServerMessage } from "./types";
 import { pkgFlavor, toV1, toV2, v1MessageProblems, v1PartProblems } from "./convert";
@@ -372,28 +373,7 @@ export function findLocalDirByRemote(remote: string): string | null {
 
 // 탭 작업폴더 재지정. 단일 컬럼이라 안전.
 export function setTabDirectory(tabId: string, directory: string): void {
-    const path = dbPath();
-    if (!path) {
-        throw new Error("opencode db not found");
-    }
-    const db = openSqlite(path);
-    try {
-        const cols = db.prepare("SELECT name FROM pragma_table_info('session_v2')").all() as { name: string }[];
-        const names = new Set(cols.map((c) => c.name));
-        if (names.has("directory")) {
-            db.prepare("UPDATE session_v2 SET directory = ? WHERE id = ?").run(directory, tabId);
-        }
-        const cols1 = db.prepare("SELECT name FROM pragma_table_info('session')").all() as { name: string }[];
-        if (new Set(cols1.map((c) => c.name)).has("directory")) {
-            try {
-                db.prepare("UPDATE session SET directory = ? WHERE id = ?").run(directory, tabId);
-            } catch {
-                // v1에 해당 행 없으면 무시
-            }
-        }
-    } finally {
-        db.close();
-    }
+    setSessionProject(tabId, directory);
 }
 
 function gitRemote(dir: string): string | null {
@@ -413,6 +393,184 @@ function gitBranch(dir: string): string | null {
         return branch.length > 0 ? branch : null;
     } catch {
         return null;
+    }
+}
+
+function gitText(dir: string, args: string[]): string | null {
+    try {
+        const out = execFileSync("git", args, {
+            cwd: dir,
+            timeout: 5000,
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "ignore"],
+        }).trim();
+        return out.length > 0 ? out : null;
+    } catch {
+        return null;
+    }
+}
+
+// OpenCode가 리모트로 프로젝트 id를 만드는 방식 그대로.
+// sha1("git-remote:" + host.toLowerCase() + "/" + 경로)
+export function remoteProjectId(remote: string): string | null {
+    const raw = remote.trim();
+    if (!raw) {
+        return null;
+    }
+    let host: string | null = null;
+    let path: string | null = null;
+    try {
+        const url = new URL(raw);
+        if (url.protocol === "file:") {
+            return null;
+        }
+        host = url.hostname;
+        path = url.pathname;
+    } catch {
+        // git@github.com:user/repo.git 형태
+        const match = raw.match(/^([^@/:]+@)?([^/:]+):(.+)$/);
+        if (!match) {
+            return null;
+        }
+        host = match[2];
+        path = match[3];
+    }
+    const normalized = path.replace(/^\/+/, "").replace(/\.git\/?$/, "").replace(/\/+$/, "");
+    if (!host || !normalized) {
+        return null;
+    }
+    return createHash("sha1").update(`git-remote:${host.toLowerCase()}/${normalized}`).digest("hex");
+}
+
+export interface ResolvedProject {
+    id: string;
+    worktree: string;
+    vcs: string | null;
+}
+
+// OpenCode의 Project.resolve 순서: .git/opencode → 리모트 해시 → 첫 커밋 → global
+export function resolveProject(directory: string): ResolvedProject {
+    const top = gitText(directory, ["rev-parse", "--show-toplevel"]);
+    const store = gitText(directory, ["rev-parse", "--git-common-dir"]);
+    if (top && store) {
+        try {
+            const committed = readFileSync(join(resolve(directory, store), "opencode"), "utf8").trim();
+            if (committed.length > 0) {
+                return { id: committed, worktree: top, vcs: "git" };
+            }
+        } catch {
+            // 파일이 없으면 다음 규칙
+        }
+    }
+    if (top) {
+        const remote = gitText(directory, ["remote", "get-url", "origin"]);
+        const fromRemote = remote ? remoteProjectId(remote) : null;
+        if (fromRemote) {
+            return { id: fromRemote, worktree: top, vcs: "git" };
+        }
+        const root = gitText(directory, ["rev-list", "--max-parents=0", "--max-count=1", "HEAD"]);
+        if (root) {
+            return { id: root, worktree: top, vcs: "git" };
+        }
+    }
+    return { id: "global", worktree: top ?? "/", vcs: top ? "git" : null };
+}
+
+// 고른 폴더의 project 행이 없으면 만든다.
+// (기존에는 아무 프로젝트에나 붙여서 탭이 엉뚱한 프로젝트로 갔다.)
+function ensureProjectRow(db: SqliteDatabase, directory: string): ResolvedProject {
+    let columns: Set<string>;
+    try {
+        columns = new Set(
+            (db.prepare("SELECT name FROM pragma_table_info('project')").all() as { name: string }[]).map((row) => row.name),
+        );
+    } catch {
+        return resolveProject(directory);
+    }
+    const resolved = resolveProject(directory);
+    const byId = db.prepare("SELECT id FROM project WHERE id = ?").get(resolved.id) as { id: string } | undefined;
+    if (byId) {
+        return resolved;
+    }
+    // id 규칙이 달라져도 같은 worktree면 기존 행을 재사용한다.
+    const byWorktree = db.prepare("SELECT id FROM project WHERE worktree = ?").get(resolved.worktree) as
+        | { id: string }
+        | undefined;
+    if (byWorktree) {
+        return { ...resolved, id: byWorktree.id };
+    }
+    const now = Date.now();
+    const values: Record<string, string | number | null> = {
+        id: resolved.id,
+        worktree: resolved.worktree,
+        time_created: now,
+        time_updated: now,
+    };
+    if (columns.has("vcs")) {
+        values.vcs = resolved.vcs;
+    }
+    if (columns.has("sandboxes")) {
+        values.sandboxes = "[]";
+    }
+    if (columns.has("name")) {
+        values.name = null;
+    }
+    if (columns.has("commands")) {
+        values.commands = null;
+    }
+    const names = Object.keys(values);
+    db.prepare(
+        `INSERT INTO project (${names.map((name) => `\`${name}\``).join(", ")}) VALUES (${names.map(() => "?").join(", ")})`,
+    ).run(...names.map((name) => values[name]));
+    return resolved;
+}
+
+// link에서 고른 폴더를 세션의 프로젝트로 확정한다.
+// OpenCode는 project_id로 탭을 묶으므로 directory와 project_id를 함께 바꾼다.
+export function setSessionProject(tabId: string, directory: string): ResolvedProject {
+    const path = dbPath();
+    if (!path) {
+        throw new Error("opencode db not found");
+    }
+    const db = openSqlite(path);
+    try {
+        const project = ensureProjectRow(db, directory);
+        for (const table of ["session", "session_v2"]) {
+            let columns: Set<string>;
+            try {
+                columns = new Set(
+                    (db.prepare(`SELECT name FROM pragma_table_info('${table}')`).all() as { name: string }[]).map(
+                        (row) => row.name,
+                    ),
+                );
+            } catch {
+                continue;
+            }
+            if (columns.size === 0) {
+                continue;
+            }
+            const sets: string[] = [];
+            const params: unknown[] = [];
+            if (columns.has("directory")) {
+                sets.push("directory = ?");
+                params.push(directory);
+            }
+            if (columns.has("project_id")) {
+                sets.push("project_id = ?");
+                params.push(project.id);
+            }
+            if (sets.length === 0) {
+                continue;
+            }
+            try {
+                db.prepare(`UPDATE ${table} SET ${sets.join(", ")} WHERE id = ?`).run(...params, tabId);
+            } catch {
+                // v1에 해당 행이 없을 수 있다.
+            }
+        }
+        return project;
+    } finally {
+        db.close();
     }
 }
 
@@ -589,12 +747,17 @@ function ensureSessionV2Parent(
     const v1 = db.prepare("SELECT project_id FROM session WHERE id = ?").get(pkg.tabId) as
         | { project_id: string | null }
         | undefined;
-    let projectId = v1?.project_id ?? null;
+    // v1의 project_id가 잘못되어 있을 수 있으므로 폴더 기준으로 다시 계산한다.
+    let projectId: string | null = null;
+    try {
+        const resolved = ensureProjectRow(db, dir);
+        const found = db.prepare("SELECT id FROM project WHERE id = ?").get(resolved.id) as { id: string } | undefined;
+        projectId = found?.id ?? null;
+    } catch {
+        projectId = null;
+    }
     if (!projectId) {
-        projectId =
-            (db.prepare("SELECT id FROM project WHERE worktree = ?").get(dir) as { id: string } | undefined)?.id ??
-            (db.prepare("SELECT id FROM project LIMIT 1").get() as { id: string } | undefined)?.id ??
-            null;
+        projectId = v1?.project_id ?? null;
     }
     if (!projectId) {
         throw new Error("no project row to attach the tab to");
@@ -647,12 +810,7 @@ export function applyTabPackageUpsert(pkg: TabPackage, fallbackTitle?: string | 
         const now = Date.now();
         const dir = pkg.directory ?? process.cwd();
         if (!exists) {
-            const proj =
-                (db.prepare("SELECT id FROM project WHERE worktree = ?").get(dir) as { id: string } | undefined) ??
-                (db.prepare("SELECT id FROM project LIMIT 1").get() as { id: string } | undefined);
-            if (!proj) {
-                throw new Error("no project row to attach the tab to");
-            }
+            const proj = ensureProjectRow(db, dir);
             const sibling = db.prepare("SELECT version, agent, model FROM session LIMIT 1").get() as
                 | { version: string; agent: string | null; model: string | null }
                 | undefined;
