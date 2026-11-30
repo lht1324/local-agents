@@ -348,7 +348,7 @@ async function chooseFolder(title: string, currentDir: string | null, prompt: st
         actions.push("skip");
 
         console.log(`  What should ${title} use on this PC?`);
-        console.log("  up/down move · enter select");
+        console.log("  ↑/↓ move · enter select · esc cancel");
         const picked = await radioPick(labels, 0);
         if (picked === null) {
             return { kind: "skip" };
