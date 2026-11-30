@@ -19,6 +19,7 @@ import {
     localRoleCounts,
     repoForDirectory,
     readSessionState,
+    resolveProject,
     sessionExists,
     setSessionProject,
     setTabDirectory,
@@ -482,6 +483,9 @@ async function onLink(arg?: string, dirArg?: string): Promise<void> {
             continue;
         }
         console.log(`  folder: ${directory === "/" ? "(none — global project)" : directory}`);
+        if (directory !== "/" && resolveProject(directory).id === "global") {
+            console.log("  note: this folder is not a git repository. OpenCode groups it under the global project.");
+        }
 
         try {
             await linkSession(sessionId);
