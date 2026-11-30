@@ -330,23 +330,18 @@ type FolderChoice =
     | { kind: "defer" }
     | { kind: "skip" };
 
-async function chooseFolder(title: string, currentDir: string | null, prompt: string): Promise<FolderChoice> {
-    const keep = currentDir && isDir(currentDir) ? currentDir : null;
+async function chooseFolder(title: string, startDir: string | null, prompt: string): Promise<FolderChoice> {
+    // 다른 PC의 경로를 이 PC에 그대로 쓴다는 전제는 두지 않는다.
+    // 이미 있는 폴더도 '현재 폴더 유지' 같은 항목 없이 항상 새로 고른다.
+    const start = startDir && isDir(startDir) ? startDir : null;
     for (;;) {
-        const labels: string[] = [];
-        const actions: string[] = [];
-        if (keep) {
-            labels.push(`Keep the current folder (${keep})`);
-            actions.push("keep");
-        }
-        labels.push("Choose a project folder…");
-        actions.push("choose");
-        labels.push("Clone the project first, then run link again");
-        actions.push("defer");
-        labels.push("Link without a project folder (global project)");
-        actions.push("global");
-        labels.push("Skip this session");
-        actions.push("skip");
+        const labels = [
+            "Choose a project folder…",
+            "Clone the project first, then run link again",
+            "Link without a project folder (global project)",
+            "Skip this session",
+        ];
+        const actions = ["choose", "defer", "global", "skip"];
 
         console.log(`  What should ${title} use on this PC?`);
         console.log("  ↑/↓ move · enter select · esc cancel");
@@ -355,11 +350,8 @@ async function chooseFolder(title: string, currentDir: string | null, prompt: st
             return { kind: "skip" };
         }
         const action = actions[picked];
-        if (action === "keep" && keep) {
-            return { kind: "folder", directory: keep };
-        }
         if (action === "choose") {
-            const pickedDir = await pickDirectory(keep, prompt);
+            const pickedDir = await pickDirectory(start, prompt);
             if (!pickedDir || !isDir(pickedDir)) {
                 console.log("  No folder selected. Choose again.");
                 continue;
@@ -441,10 +433,7 @@ async function onLink(arg?: string, dirArg?: string): Promise<void> {
 
         const currentDir = readSessionState(sessionId)?.directory ?? null;
         const remoteDir = share.directory ?? null;
-        if (currentDir) {
-            console.log(`  current: ${currentDir}`);
-        }
-        if (remoteDir && remoteDir !== currentDir) {
+        if (remoteDir) {
             console.log(`  other PC: ${remoteDir}`);
         }
 
