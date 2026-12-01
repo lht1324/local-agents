@@ -3,7 +3,6 @@ import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { checkBillingGate } from "../../../lib/billing";
 import { getDb } from "../../../lib/neon/client";
 import {
-    cloudMessages,
     cloudTabs,
     devices,
     handoffs,
@@ -15,6 +14,7 @@ import {
 import type { AppEnv } from "../../../lib/env";
 import type { AuthVariables } from "../../middleware/auth";
 import { getBaseResponse } from "../../utils/getBaseResponse";
+import { readSessionThread } from "../../utils/sessionThread";
 
 const sessions = new Hono<{ Bindings: AppEnv; Variables: AuthVariables }>();
 
@@ -195,19 +195,8 @@ sessions.get("/:id", async (c) => {
     const defaultTarget =
         activeTargets.find((t) => t.deviceId === meta[0].deviceId)?.deviceId ?? activeTargets[0]?.deviceId ?? null;
 
-    const thread = await db
-        .select({
-            id: cloudMessages.messageId,
-            seq: cloudMessages.seq,
-            role: cloudMessages.role,
-            kind: cloudMessages.kind,
-            body: cloudMessages.body,
-            createdAt: cloudMessages.createdAt,
-        })
-        .from(cloudMessages)
-        .innerJoin(cloudTabs, eq(cloudMessages.tabId, cloudTabs.id))
-        .where(and(eq(cloudMessages.tabId, id), eq(cloudTabs.userId, userId)))
-        .orderBy(cloudMessages.createdAt, cloudMessages.seq);
+    // 원천은 raw(session_message / session_part). 최신 화면 행 200개까지만.
+    const thread = await readSessionThread(userId, id);
 
     const catalog = await db
         .select({ payload: modelCatalog.payload })
@@ -243,7 +232,8 @@ sessions.get("/:id", async (c) => {
                 deviceLastSeenAt: m0.deviceLastSeenAt?.toISOString() ?? null,
             },
             approvals: approvals.map((a) => ({ ...a, message: a.message ?? null })),
-            messages: thread.map((m) => ({ ...m, createdAt: m.createdAt?.toISOString() ?? null })),
+            messages: thread.messages,
+            messagesTruncated: thread.truncated,
             stats: {
                 cost: m0.cost ?? null,
                 input: m0.lastInput ?? null,

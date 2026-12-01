@@ -4,7 +4,7 @@ import { Link, useParams } from "react-router";
 import MarkdownText from "@/components/MarkdownText";
 import { editCounts, parseToolCall, toolDetail, toolSummary, type ToolCall } from "@/lib/toolFormat";
 import { sessionsClientAPI, type SessionStats as Stats, type ApprovalRow as Approval } from "@/lib/api/client/sessionsClientAPI";
-import { messagesClientAPI } from "@/lib/api/client/messagesClientAPI";
+import { messagesClientAPI, type ThreadPayload } from "@/lib/api/client/messagesClientAPI";
 import { commandsClientAPI } from "@/lib/api/client/commandsClientAPI";
 
 function stamp(iso: string | null): string | null {
@@ -277,13 +277,30 @@ export default function SessionDetailPage() {
 
     const thread = useQuery({
         queryKey: ["thread", sessionId],
-        queryFn: () => messagesClientAPI.getMessagesBySessionId(sessionId),
+        queryFn: async () => {
+            // 직전 버전을 보내고, 바뀐 게 없으면 받아둔 스레드를 그대로 쓴다.
+            const previous = queryClient.getQueryData<ThreadPayload>(["thread", sessionId]);
+            const next = await messagesClientAPI.getMessagesBySessionId(sessionId, previous?.version ?? null);
+            if (!next) {
+                return previous ?? null;
+            }
+            if (next.unchanged && previous) {
+                return {
+                    ...previous,
+                    deviceLastSeenAt: next.deviceLastSeenAt,
+                    lastSyncAt: next.lastSyncAt,
+                    lastCommand: next.lastCommand,
+                };
+            }
+            return next;
+        },
         enabled: sessionId.length > 0,
         refetchInterval: 5000,
         refetchIntervalInBackground: false,
     });
 
     const messages = thread.data?.messages ?? detail.data?.messages ?? [];
+    const threadTruncated = thread.data?.truncated ?? detail.data?.messagesTruncated ?? false;
     const effectiveTarget = target ?? detail.data?.defaultTarget ?? null;
     const canWrite = !readOnly && effectiveTarget !== null;
     const lastCommand = thread.data?.lastCommand ?? null;
@@ -549,6 +566,14 @@ export default function SessionDetailPage() {
                 >
                     {messages.length === 0 && <p className="text-sm text-dim">No synced messages yet.</p>}
                     <ul className="space-y-2">
+                        {threadTruncated && (
+                            <li
+                                className="py-1 text-center font-mono text-xs text-dim"
+                                title="Earlier messages are not shown"
+                            >
+                                ⋯
+                            </li>
+                        )}
                         {messages.map((m) => {
                             if (m.kind === "tool") {
                                 const call = parseToolCall(m.body);

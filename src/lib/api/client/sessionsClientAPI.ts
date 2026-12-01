@@ -80,6 +80,7 @@ export interface SessionDetail {
     info: SessionInfo;
     approvals: ApprovalRow[];
     messages: MessageRow[];
+    messagesTruncated?: boolean;
     stats: SessionStats;
     targets: CommandTarget[];
     defaultTarget: string | null;

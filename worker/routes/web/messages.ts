@@ -1,7 +1,8 @@
 import { Hono } from "hono";
 import { and, desc, eq } from "drizzle-orm";
 import { getDb } from "../../../lib/neon/client";
-import { cloudMessages, cloudTabs, commands, devices, sessionsMeta } from "../../../lib/neon/schema";
+import { cloudTabs, commands, devices, sessionsMeta } from "../../../lib/neon/schema";
+import { readSessionThread, sessionThreadVersion } from "../../utils/sessionThread";
 import type { AppEnv } from "../../../lib/env";
 import type { AuthVariables } from "../../middleware/auth";
 import { getBaseResponse } from "../../utils/getBaseResponse";
@@ -16,19 +17,14 @@ messages.get("/", async (c) => {
         return getBaseResponse({ success: false, status: 400, error: "tabId is required" });
     }
     const db = getDb();
-    const thread = await db
-        .select({
-            id: cloudMessages.messageId,
-            seq: cloudMessages.seq,
-            role: cloudMessages.role,
-            kind: cloudMessages.kind,
-            body: cloudMessages.body,
-            createdAt: cloudMessages.createdAt,
-        })
-        .from(cloudMessages)
-        .innerJoin(cloudTabs, eq(cloudMessages.tabId, cloudTabs.id))
-        .where(and(eq(cloudMessages.tabId, tabId), eq(cloudTabs.userId, userId)))
-        .orderBy(cloudMessages.createdAt, cloudMessages.seq);
+    // 원천은 raw(session_message / session_part). 최신 화면 행 200개까지만.
+    // 변경이 없으면 행 데이터를 읽지 않는다 (폴링 비용 절감).
+    const previousVersion = c.req.query("version") ?? null;
+    const version = await sessionThreadVersion(userId, tabId);
+    const unchanged = previousVersion !== null && previousVersion === version;
+    const thread = unchanged
+        ? { messages: [], truncated: false }
+        : await readSessionThread(userId, tabId);
 
     const seen = await db
         .select({ lastSeenAt: devices.lastSeenAt, lastSyncAt: sessionsMeta.lastSyncAt })
@@ -49,7 +45,10 @@ messages.get("/", async (c) => {
         success: true,
         status: 200,
         data: {
-            messages: thread.map((m) => ({ ...m, createdAt: m.createdAt?.toISOString() ?? null })),
+            messages: thread.messages,
+            truncated: thread.truncated,
+            version,
+            unchanged,
             deviceLastSeenAt: seen[0]?.lastSeenAt?.toISOString() ?? null,
             lastSyncAt: seen[0]?.lastSyncAt?.toISOString() ?? null,
             lastCommand: lastCmd[0]
