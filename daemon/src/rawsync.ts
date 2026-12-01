@@ -1,4 +1,5 @@
 import { cloudGet, cloudPost } from "./cloud";
+import { readState } from "./device";
 import {
     applySessionState,
     applyTabPackageUpsert,
@@ -228,9 +229,17 @@ export async function downloadSession(
     onProgress?: (done: number, total: number | null) => void,
     // 처음 받는 탭은 사용자가 고른 폴더를 쓴다.
     directoryOverride?: string | null,
-): Promise<{ applied: number; title: string | null; cursor: { timeCreated: number; id: string } | null }> {
+): Promise<{
+    applied: number;
+    incoming: number;
+    title: string | null;
+    cursor: { timeCreated: number; id: string } | null;
+}> {
     let current = cursor;
     let applied = 0;
+    // 이 기기가 올린 행은 "새 메시지 알림"에서 뺀다. (자기 쓰기를 다시 받는 것뿐이다)
+    let incoming = 0;
+    const myDeviceId = readState()?.deviceId ?? null;
     let title: string | null = null;
     let total: number | null = null;
 
@@ -302,6 +311,9 @@ export async function downloadSession(
                 });
             }
             applied += data.messages.length;
+            incoming += myDeviceId
+                ? data.messages.filter((m) => m.deviceId !== myDeviceId).length
+                : data.messages.length;
             onProgress?.(applied, total);
         } else if (data.state) {
             applySessionState(sessionId, {
@@ -313,12 +325,12 @@ export async function downloadSession(
         }
         current = data.nextCursor ?? current;
         if (!data.hasMore) {
-            return { applied, title, cursor: current };
+            return { applied, incoming, title, cursor: current };
         }
     }
     // 상한에 걸린 경우 조용히 자르지 않는다. 다음 동기화가 커서부터 이어받는다.
     console.warn(`  ${sessionId.slice(0, 12)}: stopped at ${applied} messages (page cap). continuing next sync.`);
-    return { applied, title, cursor: current };
+    return { applied, incoming, title, cursor: current };
 }
 
 export interface SyncResult {
@@ -369,8 +381,9 @@ export async function syncShared(options?: { repairLimit?: number }): Promise<Sy
                 session.sessionId,
                 version ? `v:${version.id}:${version.at}` : `c:${cursorKey(result.cursor)}`,
             );
-            if (result.applied > 0) {
-                applied.push({ sessionId: session.sessionId, title: result.title, messages: result.applied });
+            // 남의 기기가 쓴 행만 알림 대상으로 센다.
+            if (result.incoming > 0) {
+                applied.push({ sessionId: session.sessionId, title: result.title, messages: result.incoming });
             }
         } catch {
             // 다음 주기가 잡는다
