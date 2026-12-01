@@ -5,19 +5,23 @@ import { buildThreadRows, DISPLAY_LIMIT, parseJson, RAW_LIMIT, type MessageJson,
 
 // web은 화면에 필요한 값만 받는다. 원본 data를 그대로 내리면 한 번에 수 MB가 된다.
 // user는 displayText, assistant는 content, compaction은 summary만 남긴다.
+//
+// tool 출력에는 JSON \u0000 이스케이프가 섞일 수 있다. jsonb는 이를 거부하므로
+// 앞에 백슬래시가 없는 단일 이스케이프만 공백으로 바꾼 뒤 캐스팅한다.
+const safeData = sql`(regexp_replace(${sessionMessages.data}, '(?<!\\\\)\\\\u0000', ' ', 'g')::jsonb)`;
 const compactData = sql<string>`case
     when ${sessionMessages.type} = 'user' then jsonb_build_object(
-        'metadata', jsonb_build_object('displayText', (${sessionMessages.data}::jsonb) #>> '{metadata,displayText}')
+        'metadata', jsonb_build_object('displayText', ${safeData} #>> '{metadata,displayText}')
     )::text
     when ${sessionMessages.type} = 'assistant' then jsonb_build_object(
-        'content', coalesce((${sessionMessages.data}::jsonb) -> 'content', '[]'::jsonb)
+        'content', coalesce(${safeData} -> 'content', '[]'::jsonb)
     )::text
     when ${sessionMessages.type} = 'compaction' then jsonb_build_object(
-        'summary', (${sessionMessages.data}::jsonb) ->> 'summary'
+        'summary', ${safeData} ->> 'summary'
     )::text
     else '{}' end`;
 
-// 파트는 필요한 메시지만, 200개씩 끊어 읽는다.
+// 파트는 필요한 메시지만, 100개씩 끊어 읽는다.
 // 한 번에 다 읽으면 도구 출력까지 수 MB가 되고, 화면 상한(200행)에 금방 닿는다.
 const PART_CHUNK = 100;
 

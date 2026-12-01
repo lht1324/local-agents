@@ -24,8 +24,9 @@ export interface RawPartInput {
 
 // 화면에 보이는 행 기준 상한. 세션이 짧으면 그보다 적게 나온다.
 export const DISPLAY_LIMIT = 200;
-// 표시 행 200개를 채우려고 훑는 원본 행 상한. idle/system 행이 많아 여유를 둔다.
-export const RAW_LIMIT = 2000;
+// 표시 행 200개를 채우려고 훑는 원본 행 상한. 오래된 inline content까지
+// 한 번에 읽지 않도록 작게 유지한다 (원본이 수 MB가 될 수 있다).
+export const RAW_LIMIT = 400;
 const TEXT_CAP = 8000;
 
 interface ToolBlock {
