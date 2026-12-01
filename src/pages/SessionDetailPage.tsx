@@ -373,21 +373,30 @@ export default function SessionDetailPage() {
     }, []);
     // 처음 열 때는 맨 아래로. 이후 새 메시지는 바닥 근처에 있을 때만 따라간다.
     // (위로 올려 과거를 읽는 중에 강제로 끌어내리지 않기 위함)
-    const didInitialScroll = useRef(false);
+    // 세션마다 한 번씩 적용해야 세션을 바꿔 들어와도 아래에서 시작한다.
+    const initialScrollFor = useRef<string | null>(null);
     useEffect(() => {
         const el = scrollRef.current;
         if (!el) {
             return;
         }
-        if (!didInitialScroll.current) {
-            didInitialScroll.current = true;
+        // 데이터가 오기 전에는 플래그를 소모하지 않는다. (예전에는 빈 목록에서 소모됐다)
+        if (messages.length === 0) {
+            return;
+        }
+        if (initialScrollFor.current !== sessionId) {
+            initialScrollFor.current = sessionId;
+            // 마크다운·이미지가 늦게 자리를 잡아도 끝까지 내려가도록 한 프레임 뒤 한 번 더.
             el.scrollTop = el.scrollHeight;
+            requestAnimationFrame(() => {
+                el.scrollTop = el.scrollHeight;
+            });
             return;
         }
         if (el.scrollHeight - el.scrollTop - el.clientHeight < 400) {
             el.scrollTop = el.scrollHeight;
         }
-    }, [messages.length]);
+    }, [messages.length, sessionId]);
 
     const queue = useCallback(
         async (deviceId: string, type: string, payload: unknown) => {
