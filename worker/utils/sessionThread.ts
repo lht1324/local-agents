@@ -19,7 +19,7 @@ const compactData = sql<string>`case
 
 // 파트는 필요한 메시지만, 200개씩 끊어 읽는다.
 // 한 번에 다 읽으면 도구 출력까지 수 MB가 되고, 화면 상한(200행)에 금방 닿는다.
-const PART_CHUNK = 200;
+const PART_CHUNK = 100;
 
 // 최신 원본 행을 읽어 화면 행으로 바꾼다. 조회만 하고 변환은 threadRows.ts가 한다.
 // assistant 본문은 두 형식이다: 예전 것은 message.data.content[], 최근 것은 session_part.
