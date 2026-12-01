@@ -18,7 +18,6 @@ import {
 export interface SharedSession {
     sessionId: string;
     title: string | null;
-    directory: string | null;
     parentId: string | null;
     linkedAt: string;
     updatedAt: string | null;
@@ -89,7 +88,6 @@ export async function remoteVersion(sessionId: string): Promise<{ id: string; at
 export interface ShareInfo {
     sessionId: string;
     title: string | null;
-    directory: string | null;
     sharedAt: string;
     updatedAt: string | null;
 }
@@ -209,7 +207,6 @@ interface LogResponse {
     parts: RawPart[];
     state: {
         title: string | null;
-        directory: string | null;
         agent: string | null;
         model: string | null;
         revert: string | null;
@@ -260,7 +257,7 @@ export async function downloadSession(
         }
         if (data.messages.length > 0) {
             const local = readSessionState(sessionId);
-            const directory = directoryOverride ?? local?.directory ?? data.state?.directory ?? null;
+            const directory = directoryOverride ?? local?.directory ?? null;
             const pkg: TabPackage = {
                 tabId: sessionId,
                 exportedAt: Date.now(),

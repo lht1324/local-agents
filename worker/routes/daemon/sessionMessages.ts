@@ -243,9 +243,7 @@ daemonLog.post("/", async (c) => {
                 target: sessionState.sessionId,
                 set: {
                     title: excluded("title"),
-                    // directory는 기기마다 다르다. 먼저 기록한 기기의 값을 유지한다.
-                    // (Linux 경로가 Mac의 원본 경로를 덮어쓰던 문제)
-                    directory: sql`case when ${sessionState.deviceId} = excluded."device_id" then excluded."directory" else ${sessionState.directory} end`,
+                    directory: excluded("directory"),
                     agent: excluded("agent"),
                     model: excluded("model"),
                     revert: excluded("revert"),

@@ -420,7 +420,7 @@ async function onLink(arg?: string, dirArg?: string): Promise<void> {
 
     const linked: { title: string; id: string; directory: string; applied: number }[] = [];
     const skipped: { title: string; id: string; reason: string }[] = [];
-    const deferred: { title: string; id: string; origin: string | null }[] = [];
+    const deferred: { title: string; id: string }[] = [];
     for (let index = 0; index < targets.length; index += 1) {
         const sessionId = targets[index];
         const share = shares.find((item) => item.sessionId === sessionId);
@@ -432,10 +432,6 @@ async function onLink(arg?: string, dirArg?: string): Promise<void> {
         console.log(`${position}${title}`);
 
         const currentDir = readSessionState(sessionId)?.directory ?? null;
-        const remoteDir = share.directory ?? null;
-        if (remoteDir) {
-            console.log(`  other PC: ${remoteDir}`);
-        }
 
         let directory: string | null = null;
         if (dirArg) {
@@ -458,14 +454,12 @@ async function onLink(arg?: string, dirArg?: string): Promise<void> {
             }
             if (choice.kind === "defer") {
                 console.log("  deferred: clone it on this PC, then link again.");
-                deferred.push({ title, id: sessionId, origin: remoteDir });
+                deferred.push({ title, id: sessionId });
                 continue;
             }
             directory = choice.kind === "global" ? "/" : choice.directory;
         } else if (currentDir && isDir(currentDir)) {
             directory = currentDir;
-        } else if (remoteDir && isDir(remoteDir)) {
-            directory = remoteDir;
         } else {
             console.log("  skipped: no folder selected.");
             skipped.push({ title, id: sessionId, reason: "no folder selected" });
@@ -517,9 +511,6 @@ async function onLink(arg?: string, dirArg?: string): Promise<void> {
         console.log(`Clone ${deferred.length === 1 ? "this project" : "these projects"} on this PC first, then link again:`);
         for (const item of deferred) {
             console.log(`  ${item.title}`);
-            if (item.origin) {
-                console.log(`    other PC: ${item.origin}`);
-            }
             console.log(`    localagents link ${item.id}`);
         }
     }
