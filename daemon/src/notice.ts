@@ -40,7 +40,7 @@ function flushNotice(): void {
         return;
     }
     lastShownAt = now;
-    show("새 메시지 도착", `${sessions}개 세션 · ${messages}개 메시지 — 세션을 다시 열어 주세요`);
+    show("New messages", `${sessions} session${sessions === 1 ? "" : "s"} · ${messages} message${messages === 1 ? "" : "s"} — reopen the session`);
 }
 
 function show(title: string, body: string): void {
