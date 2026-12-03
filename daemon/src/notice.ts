@@ -4,7 +4,6 @@ import { platform } from "node:os";
 // 새 메시지가 로컬에 적용됐을 때 띄우는 시스템 알림.
 // 이벤트마다 띄우면 도배되므로 5초 모았다가 1회, 같은 알림은 교체한다.
 
-const REPLACE_ID = "4242";
 const DEBOUNCE_MS = 5_000;
 // macOS는 표준 알림을 교체할 수 없어 같은 알림을 2분에 한 번만 띄운다.
 const MAC_COOLDOWN_MS = 120_000;
@@ -13,6 +12,8 @@ let timer: ReturnType<typeof setTimeout> | null = null;
 let pendingSessions = new Set<string>();
 let pendingMessages = 0;
 let lastShownAt = 0;
+// Linux는 항상 알림 하나만 유지한다. 새 알림 전에 이 id를 닫는다.
+let linuxNoticeId: string | null = null;
 
 export function queueNotice(sessionId: string, messages: number): void {
     if (messages <= 0) {
@@ -58,21 +59,85 @@ function show(title: string, body: string): void {
             execFile(
                 "osascript",
                 ["-e", `display notification ${appleString(body)} with title ${appleString(title)}`],
+                { encoding: "utf8" },
                 (error, _stdout, stderr) => logResult(error, stderr),
             );
             return;
         }
         if (platform() === "linux") {
-            // -a: 알림에 표시될 앱 이름. -r: 같은 id의 알림을 교체한다 (쌓이지 않음).
-            execFile(
-                "notify-send",
-                ["-a", "LocalAgents", "-r", REPLACE_ID, title, body],
-                (error, _stdout, stderr) => logResult(error, stderr),
-            );
+            linuxShow(title, body);
         }
     } catch (err) {
         console.error(`notice failed: ${err instanceof Error ? err.message : String(err)}`);
     }
+}
+
+// Linux: 이전 알림을 CloseNotification으로 내린 뒤 새로 고정한다 (expire_timeout=0).
+// 항상 하나만 남고, 사용자가 이미 닫았어도 다음 알림은 다시 뜬다.
+function linuxShow(title: string, body: string): void {
+    if (linuxNoticeId !== null) {
+        const id = linuxNoticeId;
+        linuxNoticeId = null;
+        execFile(
+            "gdbus",
+            [
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.Notifications",
+                "--object-path",
+                "/org/freedesktop/Notifications",
+                "--method",
+                "org.freedesktop.Notifications.CloseNotification",
+                id,
+            ],
+            { encoding: "utf8" },
+            () => undefined,
+        );
+    }
+    execFile(
+        "gdbus",
+        [
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.Notifications",
+            "--object-path",
+            "/org/freedesktop/Notifications",
+            "--method",
+            "org.freedesktop.Notifications.Notify",
+            "LocalAgents",
+            "0",
+            "",
+            title,
+            body,
+            "[]",
+            "{}",
+            "0",
+        ],
+        { encoding: "utf8" },
+        (error, stdout, stderr) => {
+            if (error) {
+                if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+                    // gdbus가 없는 배포판은 notify-send로 폴백. 지속만 되고 교체는 보장 안 됨.
+                    execFile(
+                        "notify-send",
+                        ["-a", "LocalAgents", "-t", "0", title, body],
+                        { encoding: "utf8" },
+                        (fallbackError, _fallbackOut, fallbackStderr) => logResult(fallbackError, fallbackStderr),
+                    );
+                    return;
+                }
+                logResult(error, stderr);
+                return;
+            }
+            const match = stdout.match(/uint32\s+(\d+)/);
+            if (match) {
+                linuxNoticeId = match[1];
+            }
+            console.log("notice shown");
+        },
+    );
 }
 
 function appleString(value: string): string {
