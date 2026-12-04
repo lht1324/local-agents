@@ -11,6 +11,7 @@ import { backfillMissing, syncCurrentSessions, syncMessages } from "./messages";
 import { startSubscription, type BusEvent } from "./subscribe";
 import { downloadSession, linkSession, listShared, listShares, shareSession, syncShared, uploadSession } from "./rawsync";
 import { queueNotice } from "./notice";
+import { queueRestartPrompt } from "./appPrompt";
 import { checkboxPick, dumpTab, listVersions, pullVersion, pushTabs, radioPick, syncOneTab } from "./handoff";
 import {
     countAll,
@@ -1129,6 +1130,7 @@ async function onRun(): Promise<void> {
                     repairPending = false;
                     for (const item of result.applied) {
                         queueNotice(item.sessionId, item.messages);
+                        queueRestartPrompt(item.messages);
                         console.log(`sync(${reason}): ${item.title ?? item.sessionId.slice(0, 12)} +${item.messages}`);
                     }
                 } catch {
