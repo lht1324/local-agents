@@ -232,6 +232,8 @@ export async function downloadSession(
 ): Promise<{
     applied: number;
     incoming: number;
+    // 이번에 적용된 행 중 턴 종료(idle)가 있었는지. 알림을 턴 단위로 모으는 데 쓴다.
+    turnEnded: boolean;
     title: string | null;
     cursor: { timeCreated: number; id: string } | null;
 }> {
@@ -239,6 +241,7 @@ export async function downloadSession(
     let applied = 0;
     // 이 기기가 올린 행은 "새 메시지 알림"에서 뺀다. (자기 쓰기를 다시 받는 것뿐이다)
     let incoming = 0;
+    let turnEnded = false;
     const myDeviceId = readState()?.deviceId ?? null;
     let title: string | null = null;
     let total: number | null = null;
@@ -314,6 +317,9 @@ export async function downloadSession(
             incoming += myDeviceId
                 ? data.messages.filter((m) => m.deviceId !== myDeviceId).length
                 : data.messages.length;
+            if (data.messages.some((m) => m.type === "idle")) {
+                turnEnded = true;
+            }
             onProgress?.(applied, total);
         } else if (data.state) {
             applySessionState(sessionId, {
@@ -325,12 +331,12 @@ export async function downloadSession(
         }
         current = data.nextCursor ?? current;
         if (!data.hasMore) {
-            return { applied, incoming, title, cursor: current };
+            return { applied, incoming, turnEnded, title, cursor: current };
         }
     }
     // 상한에 걸린 경우 조용히 자르지 않는다. 다음 동기화가 커서부터 이어받는다.
     console.warn(`  ${sessionId.slice(0, 12)}: stopped at ${applied} messages (page cap). continuing next sync.`);
-    return { applied, incoming, title, cursor: current };
+    return { applied, incoming, turnEnded, title, cursor: current };
 }
 
 export interface SyncResult {
@@ -342,6 +348,8 @@ export interface SyncResult {
 // 탭별로 마지막으로 본 버전/커서. 이 값이 그대로면 Neon 조회를 건너뛴다.
 const gateSeen = new Map<string, string>();
 const uploadSeen = new Map<string, number>();
+// 턴이 끝날 때까지 수신 행 수를 모아 둔다. (알림을 턴 단위로 한 번만)
+const pendingIncoming = new Map<string, number>();
 // 버전 게이트가 오래 고정되지 않도록 주기적으로 한 번은 확인한다.
 const gateSeenAt = new Map<string, number>();
 const GATE_MAX_AGE_MS = 5 * 60_000;
@@ -387,9 +395,20 @@ export async function syncShared(options?: { repairLimit?: number }): Promise<Sy
             } else {
                 gateSeen.delete(session.sessionId);
             }
-            // 남의 기기가 쓴 행만 알림 대상으로 센다.
+            // 남의 기기가 쓴 행만 센다. 턴이 끝날 때까지 모았다가 한 번에 알린다.
             if (result.incoming > 0) {
-                applied.push({ sessionId: session.sessionId, title: result.title, messages: result.incoming });
+                pendingIncoming.set(
+                    session.sessionId,
+                    (pendingIncoming.get(session.sessionId) ?? 0) + result.incoming,
+                );
+            }
+            // 턴 종료(idle)가 적용됐을 때만 알림한다. 그 전에는 데이터만 조용히 동기화.
+            if (result.turnEnded) {
+                const pending = pendingIncoming.get(session.sessionId) ?? 0;
+                pendingIncoming.delete(session.sessionId);
+                if (pending > 0) {
+                    applied.push({ sessionId: session.sessionId, title: result.title, messages: pending });
+                }
             }
         } catch {
             // 다음 주기가 잡는다
