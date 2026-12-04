@@ -342,10 +342,10 @@ export interface SyncResult {
 // 탭별로 마지막으로 본 버전/커서. 이 값이 그대로면 Neon 조회를 건너뛴다.
 const gateSeen = new Map<string, string>();
 const uploadSeen = new Map<string, number>();
+// 버전 게이트가 오래 고정되지 않도록 주기적으로 한 번은 확인한다.
+const gateSeenAt = new Map<string, number>();
+const GATE_MAX_AGE_MS = 5 * 60_000;
 
-function cursorKey(cursor: { timeCreated: number; id: string } | null): string {
-    return cursor ? `${cursor.timeCreated}:${cursor.id}` : "-";
-}
 
 export async function syncShared(options?: { repairLimit?: number }): Promise<SyncResult> {
     const shared = await listShared();
@@ -369,18 +369,24 @@ export async function syncShared(options?: { repairLimit?: number }): Promise<Sy
             }
         }
         // 다운로드: DO 버전이 그대로면 Neon 조회를 건너뛴다.
+        // 다만 버전을 못 받았거나 게이트가 오래됐으면 건너뛰지 않는다.
+        // (커서 폴백 게이트가 고정되면 새 행이 와도 영원히 skip 되는 교착 방지)
         const version = await remoteVersion(session.sessionId).catch(() => null);
-        const gate = version ? `v:${version.id}:${version.at}` : `c:${cursorKey(session.downCursor)}`;
-        if (gateSeen.get(session.sessionId) === gate) {
+        const gate = version ? `v:${version.id}:${version.at}` : null;
+        const seenAt = gateSeenAt.get(session.sessionId) ?? 0;
+        const stale = Date.now() - seenAt > GATE_MAX_AGE_MS;
+        if (gate !== null && !stale && gateSeen.get(session.sessionId) === gate) {
             continue;
         }
         try {
             const result = await downloadSession(session.sessionId, session.downCursor);
             session.downCursor = result.cursor;
-            gateSeen.set(
-                session.sessionId,
-                version ? `v:${version.id}:${version.at}` : `c:${cursorKey(result.cursor)}`,
-            );
+            gateSeenAt.set(session.sessionId, Date.now());
+            if (gate !== null) {
+                gateSeen.set(session.sessionId, gate);
+            } else {
+                gateSeen.delete(session.sessionId);
+            }
             // 남의 기기가 쓴 행만 알림 대상으로 센다.
             if (result.incoming > 0) {
                 applied.push({ sessionId: session.sessionId, title: result.title, messages: result.incoming });

@@ -1,5 +1,8 @@
 import { execFile } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
 import { platform } from "node:os";
+import { join } from "node:path";
+import { envSuffix, stateDir } from "./device";
 
 // 새 메시지가 로컬에 적용됐을 때 띄우는 시스템 알림.
 // 이벤트마다 띄우면 도배되므로 5초 모았다가 1회, 같은 알림은 교체한다.
@@ -14,6 +17,28 @@ let pendingMessages = 0;
 let lastShownAt = 0;
 // Linux는 항상 알림 하나만 유지한다. 새 알림 전에 이 id를 닫는다.
 let linuxNoticeId: string | null = null;
+
+// 데몬이 재시작돼도 이전 알림을 닫을 수 있게 마지막 id를 남긴다.
+function noticeIdPath(): string {
+    return join(stateDir(), `notice${envSuffix()}.id`);
+}
+
+function readNoticeId(): string | null {
+    try {
+        const value = readFileSync(noticeIdPath(), "utf8").trim();
+        return /^\d+$/.test(value) ? value : null;
+    } catch {
+        return null;
+    }
+}
+
+function writeNoticeId(id: string): void {
+    try {
+        writeFileSync(noticeIdPath(), id, { mode: 0o600 });
+    } catch {
+        // 다음 알림이 다시 시도한다.
+    }
+}
 
 export function queueNotice(sessionId: string, messages: number): void {
     if (messages <= 0) {
@@ -75,6 +100,9 @@ function show(title: string, body: string): void {
 // Linux: 이전 알림을 CloseNotification으로 내린 뒤 새로 고정한다 (expire_timeout=0).
 // 항상 하나만 남고, 사용자가 이미 닫았어도 다음 알림은 다시 뜬다.
 function linuxShow(title: string, body: string): void {
+    if (linuxNoticeId === null) {
+        linuxNoticeId = readNoticeId();
+    }
     if (linuxNoticeId !== null) {
         const id = linuxNoticeId;
         linuxNoticeId = null;
@@ -134,6 +162,7 @@ function linuxShow(title: string, body: string): void {
             const match = stdout.match(/uint32\s+(\d+)/);
             if (match) {
                 linuxNoticeId = match[1];
+                writeNoticeId(match[1]);
             }
             console.log("notice shown");
         },

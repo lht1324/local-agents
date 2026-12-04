@@ -75,14 +75,14 @@ export interface ServerState {
     password: string;
 }
 
-function stateDir(): string {
+export function stateDir(): string {
     return join(homedir(), ".config", "localagents");
 }
 
 // 운영은 기존 경로(device.json)를 그대로 쓴다. 그 외(개발·자체 호스팅)는 호스트별로 나눈다.
 // 한 파일을 쓰면 dev 로그인이 운영 로그인을 덮어써 두 환경을 함께 쓸 수 없다.
 // 서버 주소가 곧 환경이므로 파일 이름도 서버 주소에서 만든다.
-function envSuffix(): string {
+export function envSuffix(): string {
     const url = baseUrl();
     if (url === "https://localagents.link") {
         return "";
