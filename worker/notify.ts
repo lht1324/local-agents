@@ -7,11 +7,20 @@ export async function notifyUser(userId: string, event: NotifyEvent): Promise<vo
     try {
         const env = getServerEnv();
         const stub = env.ROOMS.get(env.ROOMS.idFromName(userId));
-        await stub.fetch("https://room/notify", {
+        const response = await stub.fetch("https://room/notify", {
             method: "POST",
             headers: { "content-type": "application/json" },
             body: JSON.stringify(event),
         });
+        if (!response.ok) {
+            console.warn(`notify rejected (${event.kind}): ${response.status}`);
+            return;
+        }
+        const body = (await response.json().catch(() => null)) as { delivered?: unknown } | null;
+        const delivered = typeof body?.delivered === "number" ? body.delivered : -1;
+        if (event.kind === "log" && delivered === 0) {
+            console.warn("notify delivered 0 (log) — no live socket for this user");
+        }
     } catch (error) {
         console.warn(`notify failed (${event.kind}):`, error);
     }

@@ -352,7 +352,7 @@ const uploadSeen = new Map<string, number>();
 const pendingIncoming = new Map<string, number>();
 // 버전 게이트가 오래 고정되지 않도록 주기적으로 한 번은 확인한다.
 const gateSeenAt = new Map<string, number>();
-const GATE_MAX_AGE_MS = 5 * 60_000;
+const GATE_MAX_AGE_MS = 60_000;
 
 
 export async function syncShared(options?: { repairLimit?: number }): Promise<SyncResult> {

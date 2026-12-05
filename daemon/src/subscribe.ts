@@ -60,6 +60,7 @@ export function startSubscription(onEvent: (event: BusEvent) => void): () => voi
             if (!data || data.type === "hello") {
                 return;
             }
+            console.log(`ws: event ${data.kind ?? "?"}`);
             try {
                 onEvent(data);
             } catch {
