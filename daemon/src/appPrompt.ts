@@ -34,7 +34,6 @@ function flush(): void {
     if (now - lastPromptAt < COOLDOWN_MS) {
         return;
     }
-    lastPromptAt = now;
     promptOpen = true;
     const text = "New messages from another PC.\nRestart OpenCode to see them?";
     if (platform() === "darwin") {
@@ -42,7 +41,7 @@ function flush(): void {
         return;
     }
     if (platform() === "linux") {
-        linuxPrompt(text, 0);
+        linuxPrompt(text);
         return;
     }
     promptOpen = false;
@@ -50,6 +49,8 @@ function flush(): void {
 
 function finish(restart: boolean, source: string): void {
     promptOpen = false;
+    // 실제로 대화상자가 뜬 뒤에만 쿨다운을 시작한다.
+    lastPromptAt = Date.now();
     if (!restart) {
         return;
     }
@@ -109,7 +110,46 @@ function linuxDialogs(text: string): DialogTool[] {
     ];
 }
 
-function linuxPrompt(text: string, index: number): void {
+// 부팅 직후 데몬은 DISPLAY가 없다. user manager의 세션 환경을 읽어와 넘긴다.
+function graphicalEnv(cb: (env: NodeJS.ProcessEnv | null) => void): void {
+    execFile("systemctl", ["--user", "show-environment"], { encoding: "utf8" }, (error, stdout) => {
+        if (error) {
+            cb(null);
+            return;
+        }
+        const env: NodeJS.ProcessEnv = { ...process.env };
+        for (const line of stdout.split("\n")) {
+            const index = line.indexOf("=");
+            if (index <= 0) {
+                continue;
+            }
+            const key = line.slice(0, index);
+            if (
+                key === "DISPLAY" ||
+                key === "WAYLAND_DISPLAY" ||
+                key === "XAUTHORITY" ||
+                key === "DBUS_SESSION_BUS_ADDRESS" ||
+                key === "XDG_RUNTIME_DIR"
+            ) {
+                env[key] = line.slice(index + 1);
+            }
+        }
+        cb(env);
+    });
+}
+
+function linuxPrompt(text: string): void {
+    graphicalEnv((env) => {
+        if (!env || (!env.DISPLAY && !env.WAYLAND_DISPLAY)) {
+            promptOpen = false;
+            console.error("prompt skipped: no display (graphical session not ready)");
+            return;
+        }
+        linuxTryTool(text, 0, env);
+    });
+}
+
+function linuxTryTool(text: string, index: number, env: NodeJS.ProcessEnv): void {
     const tools = linuxDialogs(text);
     if (index >= tools.length) {
         promptOpen = false;
@@ -117,10 +157,10 @@ function linuxPrompt(text: string, index: number): void {
         return;
     }
     const tool = tools[index];
-    execFile(tool.cmd, tool.args, { encoding: "utf8" }, (error) => {
+    execFile(tool.cmd, tool.args, { encoding: "utf8", env }, (error) => {
         if (error) {
             if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-                linuxPrompt(text, index + 1);
+                linuxTryTool(text, index + 1, env);
                 return;
             }
             // 취소/타임아웃은 0이 아닌 종료 코드로 정상 반환된다.
