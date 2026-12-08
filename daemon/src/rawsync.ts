@@ -133,9 +133,15 @@ export async function uploadSession(
         candidates = [...afterMark, ...recent];
     }
     // AI 답변은 스트리밍 중 계속 갱신된다. 완료된 답변만, 또는 60초 이상 멈춘 것만 보낸다.
+    // 단, 뒤에 idle(턴 종료)이 있는 답변은 완료 표시가 늦어도 반드시 함께 보낸다.
+    // (idle이 먼저 올라가 워터마크를 앞으로 밀면 그 답변이 영영 누락된다)
     const now = Date.now();
+    const idleTimes = candidates.filter((row) => row.type === "idle").map((row) => row.createdAt);
     const rows = candidates.filter((row) => {
         if (row.type !== "assistant" || isFinished(row.data)) {
+            return true;
+        }
+        if (idleTimes.some((at) => at >= row.createdAt)) {
             return true;
         }
         return now - (row.updatedAt ?? row.createdAt) > 60_000;
