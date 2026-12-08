@@ -11,7 +11,7 @@ import { backfillMissing, syncCurrentSessions, syncMessages } from "./messages";
 import { startSubscription, type BusEvent } from "./subscribe";
 import { downloadSession, linkSession, listShared, listShares, shareSession, syncShared, uploadSession } from "./rawsync";
 import { queueNotice } from "./notice";
-import { queueRestartPrompt } from "./appPrompt";
+import { queueRestartPrompt, shutdownPrompts } from "./appPrompt";
 import { checkboxPick, dumpTab, listVersions, pullVersion, pushTabs, radioPick, syncOneTab } from "./handoff";
 import {
     countAll,
@@ -1075,6 +1075,7 @@ async function onRun(): Promise<void> {
     let stopping = false;
     const stop = () => {
         stopping = true;
+        shutdownPrompts();
     };
     process.once("SIGINT", stop);
     process.once("SIGTERM", stop);
@@ -1218,6 +1219,7 @@ async function onRun(): Promise<void> {
         }
     }
     stopSubscription();
+    shutdownPrompts();
     if (sharedSyncTimer) {
         clearTimeout(sharedSyncTimer);
     }

@@ -31,6 +31,21 @@ interface AppInfo {
 
 const APP_PATTERN = platform() === "darwin" ? "OpenCode.app/Contents/MacOS" : "/usr/lib/opencode-desktop";
 
+// 데몬 종료 시 감시 타이머와 열린 대화상자를 정리한다.
+// (정리하지 않으면 setInterval이 이벤트 루프를 잡아 프로세스가 끝나지 않는다)
+export function shutdownPrompts(): void {
+    stopWatch();
+    if (dialogChild) {
+        try {
+            dialogChild.kill();
+        } catch {
+            // 이미 종료됨
+        }
+        dialogChild = null;
+    }
+    promptOpen = false;
+}
+
 export function queueRestartPrompt(messages: number): void {
     if (messages <= 0) {
         return;
