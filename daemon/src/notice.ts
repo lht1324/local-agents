@@ -8,13 +8,10 @@ import { envSuffix, stateDir } from "./device";
 // 이벤트마다 띄우면 도배되므로 5초 모았다가 1회, 같은 알림은 교체한다.
 
 const DEBOUNCE_MS = 5_000;
-// macOS는 표준 알림을 교체할 수 없어 같은 알림을 2분에 한 번만 띄운다.
-const MAC_COOLDOWN_MS = 120_000;
 
 let timer: ReturnType<typeof setTimeout> | null = null;
 let pendingSessions = new Set<string>();
 let pendingMessages = 0;
-let lastShownAt = 0;
 // Linux는 항상 알림 하나만 유지한다. 새 알림 전에 이 id를 닫는다.
 let linuxNoticeId: string | null = null;
 
@@ -61,11 +58,6 @@ function flushNotice(): void {
     pendingSessions = new Set();
     pendingMessages = 0;
 
-    const now = Date.now();
-    if (platform() === "darwin" && now - lastShownAt < MAC_COOLDOWN_MS) {
-        return;
-    }
-    lastShownAt = now;
     show("New messages", `${sessions} session${sessions === 1 ? "" : "s"} · ${messages} message${messages === 1 ? "" : "s"} — reopen the session`);
 }
 
