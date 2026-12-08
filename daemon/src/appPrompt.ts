@@ -1,18 +1,35 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { platform } from "node:os";
 
 // 새 메시지가 적용됐을 때 "재시작할까요?" 대화상자를 띄운다.
 // 알림 액션 버튼은 DE마다 지원이 달라서, 버튼이 보장되는 대화상자를 쓴다.
 // (Linux: zenity → kdialog → yad → xmessage, macOS: display dialog)
+//
+// 질문창은 자동으로 닫지 않는다. 사용자가 자리에 없어도 기다렸다가 보여주기 위함.
+// 대신 앱이 재시작/종료되면 감시하다가 창을 닫는다 (할 일이 사라졌으므로).
 
 const DEBOUNCE_MS = 5_000;
 const COOLDOWN_MS = 2 * 60_000;
-const DIALOG_TIMEOUT_SEC = 60;
+const WATCH_MS = 2_000;
+// 앱이 방금 시작된 경우(콜드부팅/로그인 직후)는 질문하지 않는다.
+// 앱이 새로 뜨면 세션을 열 때 최신 DB를 읽으므로 재시작이 필요 없다.
+const COLD_START_SEC = 120;
 
 let timer: ReturnType<typeof setTimeout> | null = null;
 let pending = false;
 let promptOpen = false;
 let lastPromptAt = 0;
+let dialogChild: ChildProcess | null = null;
+let watchTimer: ReturnType<typeof setInterval> | null = null;
+let expectedApp: AppInfo | null = null;
+
+interface AppInfo {
+    pid: string;
+    started: string;
+    age: number | null;
+}
+
+const APP_PATTERN = platform() === "darwin" ? "OpenCode.app/Contents/MacOS" : "/usr/lib/opencode-desktop";
 
 export function queueRestartPrompt(messages: number): void {
     if (messages <= 0) {
@@ -30,24 +47,52 @@ function flush(): void {
         return;
     }
     pending = false;
-    const now = Date.now();
-    if (now - lastPromptAt < COOLDOWN_MS) {
+    if (Date.now() - lastPromptAt < COOLDOWN_MS) {
         return;
     }
     promptOpen = true;
-    const text = "New messages from another PC.\nRestart OpenCode to see them?";
-    if (platform() === "darwin") {
-        macPrompt(text);
-        return;
-    }
-    if (platform() === "linux") {
-        linuxPrompt(text);
-        return;
-    }
+    appInfo((info) => {
+        if (!info) {
+            abortPrompt("app is not running");
+            return;
+        }
+        if (info.age !== null && info.age < COLD_START_SEC) {
+            abortPrompt(`app started ${info.age}s ago (cold start)`);
+            return;
+        }
+        expectedApp = info;
+        lastPromptAt = Date.now();
+        startWatch();
+        const text = "New messages from another PC.\nRestart OpenCode to see them?";
+        if (platform() === "darwin") {
+            macPrompt(text);
+            return;
+        }
+        if (platform() === "linux") {
+            linuxPrompt(text);
+            return;
+        }
+        abortPrompt("unsupported platform");
+    });
+}
+
+function abortPrompt(reason: string): void {
+    stopWatch();
+    dialogChild = null;
+    expectedApp = null;
     promptOpen = false;
+    // 실패/스킵은 쿨다운을 소모하지 않는다. 다음 턴에 다시 시도한다.
+    lastPromptAt = 0;
+    console.error(`prompt skipped: ${reason}`);
 }
 
 function finish(restart: boolean, source: string): void {
+    if (!promptOpen) {
+        return;
+    }
+    stopWatch();
+    dialogChild = null;
+    expectedApp = null;
     promptOpen = false;
     // 실제로 대화상자가 뜬 뒤에만 쿨다운을 시작한다.
     lastPromptAt = Date.now();
@@ -58,12 +103,89 @@ function finish(restart: boolean, source: string): void {
     restartApp();
 }
 
-function macPrompt(text: string): void {
-    const script = `display dialog ${appleString(text)} buttons {"Later","Restart"} default button "Restart" with title "LocalAgents" giving up after ${DIALOG_TIMEOUT_SEC}`;
-    execFile("osascript", ["-e", script], { encoding: "utf8" }, (error, stdout) => {
+function stopWatch(): void {
+    if (watchTimer) {
+        clearInterval(watchTimer);
+        watchTimer = null;
+    }
+}
+
+// 질문창이 열려 있는 동안에만 앱 상태를 확인한다.
+// 앱이 재시작됐거나 사라졌으면 더 물을 이유가 없으므로 창을 닫는다.
+function startWatch(): void {
+    stopWatch();
+    watchTimer = setInterval(() => {
+        appInfo((now) => {
+            if (!expectedApp || !promptOpen) {
+                return;
+            }
+            if (now && now.pid === expectedApp.pid && now.started === expectedApp.started) {
+                return;
+            }
+            const child = dialogChild;
+            stopWatch();
+            dialogChild = null;
+            expectedApp = null;
+            if (child) {
+                try {
+                    child.kill();
+                } catch {
+                    // 이미 종료됨
+                }
+            }
+            finish(false, "app restarted");
+        });
+    }, WATCH_MS);
+}
+
+function appInfo(cb: (info: AppInfo | null) => void): void {
+    execFile("pgrep", ["-f", APP_PATTERN], { encoding: "utf8" }, (error, stdout) => {
         if (error) {
-            promptOpen = false;
-            console.error(`prompt failed: ${error.message}`);
+            cb(null);
+            return;
+        }
+        const pid = stdout
+            .split("\n")
+            .map((line) => line.trim())
+            .filter((line) => /^\d+$/.test(line))
+            .sort((a, b) => Number(a) - Number(b))[0];
+        if (!pid) {
+            cb(null);
+            return;
+        }
+        execFile("ps", ["-o", "lstart=", "-p", pid], { encoding: "utf8" }, (startError, startedOut) => {
+            if (startError) {
+                cb(null);
+                return;
+            }
+            execFile("ps", ["-o", "etime=", "-p", pid], { encoding: "utf8" }, (ageError, etimeOut) => {
+                cb({
+                    pid,
+                    started: startedOut.trim(),
+                    age: ageError ? null : parseEtime(etimeOut),
+                });
+            });
+        });
+    });
+}
+
+function parseEtime(value: string): number | null {
+    const match = value.trim().match(/^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/);
+    if (!match) {
+        return null;
+    }
+    const days = Number(match[1] ?? 0);
+    const hours = Number(match[2] ?? 0);
+    const minutes = Number(match[3]);
+    const seconds = Number(match[4]);
+    return days * 86_400 + hours * 3_600 + minutes * 60 + seconds;
+}
+
+function macPrompt(text: string): void {
+    const script = `display dialog ${appleString(text)} buttons {"Later","Restart"} default button "Later" with title "LocalAgents"`;
+    dialogChild = execFile("osascript", ["-e", script], { encoding: "utf8" }, (error, stdout) => {
+        if (error) {
+            abortPrompt(`mac dialog failed: ${error.message}`);
             return;
         }
         finish(stdout.includes("button returned:Restart"), "dialog");
@@ -85,7 +207,7 @@ function linuxDialogs(text: string): DialogTool[] {
                 `--text=${text}`,
                 "--ok-label=Restart",
                 "--cancel-label=Later",
-                `--timeout=${DIALOG_TIMEOUT_SEC}`,
+                "--default-cancel",
             ],
         },
         {
@@ -94,14 +216,7 @@ function linuxDialogs(text: string): DialogTool[] {
         },
         {
             cmd: "yad",
-            args: [
-                "--question",
-                "--title=LocalAgents",
-                `--text=${text}`,
-                "--button=Later:1",
-                "--button=Restart:0",
-                `--timeout=${DIALOG_TIMEOUT_SEC}`,
-            ],
+            args: ["--question", "--title=LocalAgents", `--text=${text}`, "--button=Later:1", "--button=Restart:0"],
         },
         {
             cmd: "xmessage",
@@ -141,8 +256,7 @@ function graphicalEnv(cb: (env: NodeJS.ProcessEnv | null) => void): void {
 function linuxPrompt(text: string): void {
     graphicalEnv((env) => {
         if (!env || (!env.DISPLAY && !env.WAYLAND_DISPLAY)) {
-            promptOpen = false;
-            console.error("prompt skipped: no display (graphical session not ready)");
+            abortPrompt("no display (graphical session not ready)");
             return;
         }
         linuxTryTool(text, 0, env);
@@ -152,18 +266,17 @@ function linuxPrompt(text: string): void {
 function linuxTryTool(text: string, index: number, env: NodeJS.ProcessEnv): void {
     const tools = linuxDialogs(text);
     if (index >= tools.length) {
-        promptOpen = false;
-        console.error("prompt failed: no dialog tool (zenity/kdialog/yad/xmessage)");
+        abortPrompt("no dialog tool (zenity/kdialog/yad/xmessage)");
         return;
     }
     const tool = tools[index];
-    execFile(tool.cmd, tool.args, { encoding: "utf8", env }, (error) => {
+    dialogChild = execFile(tool.cmd, tool.args, { encoding: "utf8", env }, (error) => {
         if (error) {
             if ((error as NodeJS.ErrnoException).code === "ENOENT") {
                 linuxTryTool(text, index + 1, env);
                 return;
             }
-            // 취소/타임아웃은 0이 아닌 종료 코드로 정상 반환된다.
+            // 취소/닫힘은 0이 아닌 종료 코드로 정상 반환된다.
             finish(false, tool.cmd);
             return;
         }
