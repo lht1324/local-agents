@@ -105,3 +105,4 @@ export default app;
 
 // Durable Object 클래스는 엔트리 모듈에서 export되어야 wrangler가 바인딩한다.
 export { NotificationRoom } from "./do/room";
+export { SessionRoom } from "./do/session";

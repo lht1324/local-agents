@@ -27,6 +27,10 @@ export interface AppEnv {
     HANDOFFS_BUCKET_NAME: string;
     /** 알림 버스. 사용자당 Durable Object 하나가 열린 WebSocket을 들고 있다. */
     ROOMS: DurableObjectNamespace;
+    /** D1 레지스트리. 기기/구독/세션 목록/공유/링크/명령 등 횡단 데이터. */
+    REGISTRY: D1Database;
+    /** 세션별 SQLite DO. 세션 본문/상태/버전을 들고 있다. */
+    SESSION_ROOM: DurableObjectNamespace;
 }
 
 let bound: AppEnv | null = null;
