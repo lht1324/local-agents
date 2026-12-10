@@ -78,6 +78,9 @@ export class SessionRoom implements DurableObject {
             if (url.pathname === "/version") {
                 return this.version();
             }
+            if (url.pathname === "/watermark") {
+                return this.watermark(url);
+            }
             if (url.pathname === "/state") {
                 return json({ state: this.stateRow() });
             }
@@ -334,6 +337,43 @@ export class SessionRoom implements DurableObject {
                 ?.n ?? 0,
         );
         return json({ messages, parts, state: this.stateRow(), total });
+    }
+
+    // 이 기기가 마지막으로 올린 위치. 첫 업로드면 null → 데몬이 전체를 보낸다.
+    private watermark(url: URL): Response {
+        const deviceId = url.searchParams.get("deviceId") ?? "";
+        if (!deviceId) {
+            return json({ watermark: null });
+        }
+        const sql = this.ctx.storage.sql;
+        const last = sql
+            .exec(
+                `SELECT time_created AS timeCreated, id
+                 FROM session_message
+                 WHERE device_id = ?
+                 ORDER BY time_created DESC, id DESC
+                 LIMIT 1`,
+                deviceId,
+            )
+            .toArray()[0] as { timeCreated?: number; id?: string } | undefined;
+        if (!last?.id || typeof last.timeCreated !== "number") {
+            return json({ watermark: null });
+        }
+        // 스트리밍 중 data가 바뀐 행을 다시 보내기 위한 수정 워터마크.
+        const updated = sql
+            .exec(
+                `SELECT max(coalesce(time_updated, time_created)) AS m
+                 FROM session_message WHERE device_id = ?`,
+                deviceId,
+            )
+            .toArray()[0] as { m?: number | null } | undefined;
+        return json({
+            watermark: {
+                timeCreated: last.timeCreated,
+                id: last.id,
+                timeUpdated: typeof updated?.m === "number" ? updated.m : last.timeCreated,
+            },
+        });
     }
 
     private version(): Response {
