@@ -1,10 +1,8 @@
 import { Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
-import { and, eq, isNull } from "drizzle-orm";
 import { unsealConnect, sealConnect } from "../../lib/auth/packet";
+import { d1First } from "../../lib/d1/client";
 import { linkDevice } from "../../lib/device/link";
-import { getDb } from "../../lib/neon/client";
-import { devices } from "../../lib/neon/schema";
 import type { AppEnv } from "../../lib/env";
 import { loadSessionUser } from "../middleware/auth";
 import { getBaseResponse } from "../utils/getBaseResponse";
@@ -84,12 +82,14 @@ pairing.get("/begin", async (c) => {
 
     // 이미 이 계정에 연결된 기기면 승인 화면을 건너뛰고 토큰을 발급한다.
     if (/^\d+$/.test(params.port)) {
-        const known = await getDb()
-            .select({ id: devices.id })
-            .from(devices)
-            .where(and(eq(devices.id, params.device), eq(devices.userId, user.id), isNull(devices.unlinkedAt)))
-            .limit(1);
-        if (known.length > 0) {
+        const known = await d1First<{ id: string }>(
+            `SELECT id FROM devices
+             WHERE id = ? AND user_id = ? AND unlinked_at IS NULL
+             LIMIT 1`,
+            params.device,
+            user.id,
+        );
+        if (known) {
             // 자동 연결도 막지 않는다. 기기 연결은 허용하고 사용(동기화)만 게이트한다.
             // 여기서 막으면 데몬이 콜백을 기다린 채 멈춘다.
             const token = await linkDevice({

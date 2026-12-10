@@ -1,16 +1,6 @@
 import { Hono } from "hono";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { checkBillingGate } from "../../../lib/billing";
-import { getDb } from "../../../lib/neon/client";
-import {
-    cloudTabs,
-    devices,
-    handoffs,
-    modelCatalog,
-    pendingApprovals,
-    sessionLocations,
-    sessionsMeta,
-} from "../../../lib/neon/schema";
+import { d1All, d1First } from "../../../lib/d1/client";
 import type { AppEnv } from "../../../lib/env";
 import type { AuthVariables } from "../../middleware/auth";
 import { getBaseResponse } from "../../utils/getBaseResponse";
@@ -20,83 +10,47 @@ const sessions = new Hono<{ Bindings: AppEnv; Variables: AuthVariables }>();
 
 const ACTIVE_MS = 120_000;
 
-// 목록: 내 세션 (소유는 user_id)
+interface SessionListRow {
+    id: string;
+    title: string;
+    status: string;
+    lastSyncAt: number | null;
+    lastBodySyncAt: number | null;
+    updatedAt: number;
+}
+
+// 목록: 내 세션 (소유는 user_id). 헤더·통계는 D1 레지스트리.
 sessions.get("/", async (c) => {
     const userId = c.get("userId");
     const gate = await checkBillingGate(userId);
     if (!gate.allowed) {
         return getBaseResponse({ success: false, status: 403, error: "trial_ended" });
     }
-    const db = getDb();
-    const rows = await db
-        .select({
-            id: sessionsMeta.id,
-            title: sessionsMeta.title,
-            status: sessionsMeta.status,
-            lastSyncAt: sessionsMeta.lastSyncAt,
-            lastBodySyncAt: sessionsMeta.lastBodySyncAt,
-            updatedAt: sessionsMeta.updatedAt,
-        })
-        .from(sessionsMeta)
-        .where(and(eq(sessionsMeta.userId, userId), isNull(sessionsMeta.parentId)))
-        // 지금 본문이 올라오는 세션이 위로. 나머지는 최근 만들어진 순.
-        .orderBy(sql`${sessionsMeta.lastBodySyncAt} desc nulls last`, desc(sessionsMeta.sessionCreatedAt));
+    const rows = await d1All<SessionListRow>(
+        `SELECT id, title, status, last_sync_at AS lastSyncAt, last_body_sync_at AS lastBodySyncAt,
+                updated_at AS updatedAt
+         FROM sessions_meta
+         WHERE user_id = ? AND parent_id IS NULL
+         ORDER BY last_body_sync_at DESC NULLS LAST, session_created_at DESC`,
+        userId,
+    );
 
     // 최근에 본문이 동기화된 세션 = 지금 돌고 있는 세션(live). 나머지는 기록만 남은 frozen.
     const LIVE_MS = 40 * 60 * 1000;
     const now = Date.now();
 
-    // 다른 PC가 push했지만 이 계정의 기기가 아직 받지 않은 세션. CLI pull과 같은 판정 규칙.
-    const versions = await db
-        .select({
-            tabId: handoffs.tabId,
-            createdAt: handoffs.createdAt,
-            receivedBy: handoffs.receivedBy,
-        })
-        .from(handoffs)
-        .where(eq(handoffs.userId, userId))
-        .orderBy(desc(handoffs.createdAt))
-        .limit(50);
-    const myDevices = await db
-        .select({ id: devices.id })
-        .from(devices)
-        .where(and(eq(devices.userId, userId), isNull(devices.unlinkedAt)));
-    const myDeviceIds = new Set(myDevices.map((d) => d.id));
-    // 세션별 최신 1건만 후보. 내 기기가 이미 받은 것은 제외한다.
-    const latestVersion = new Map<string, { createdAt: Date; receivedBy: string | null }>();
-    for (const v of versions) {
-        const cur = latestVersion.get(v.tabId);
-        if (!cur || v.createdAt > cur.createdAt) {
-            latestVersion.set(v.tabId, { createdAt: v.createdAt, receivedBy: v.receivedBy });
-        }
-    }
-    const pendingHandoffs = [...latestVersion.entries()].filter(
-        ([, v]) => !(v.receivedBy && myDeviceIds.has(v.receivedBy)),
-    );
-    const mirror = await db.select({ id: cloudTabs.id }).from(cloudTabs).where(eq(cloudTabs.userId, userId));
-    const mirrorSet = new Set(mirror.map((t) => t.id));
-    let newTabs = 0;
-    let updatedTabs = 0;
-    for (const [tabId] of pendingHandoffs) {
-        if (mirrorSet.has(tabId)) {
-            updatedTabs += 1;
-        } else {
-            newTabs += 1;
-        }
-    }
-    const waiting = newTabs + updatedTabs > 0 ? { newTabs, updatedTabs } : null;
-
     return getBaseResponse({
         success: true,
         status: 200,
         data: {
-            waiting,
+            // legacy push/pull 대기 배지는 raw 자동 동기화로 대체됐다. 프런트 호환용 null.
+            waiting: null,
             items: rows.map((r) => ({
                 ...r,
-                lastSyncAt: r.lastSyncAt?.toISOString() ?? null,
-                lastBodySyncAt: r.lastBodySyncAt?.toISOString() ?? null,
-                updatedAt: r.updatedAt.toISOString(),
-                live: r.lastBodySyncAt ? now - r.lastBodySyncAt.getTime() < LIVE_MS : false,
+                lastSyncAt: r.lastSyncAt ? new Date(r.lastSyncAt).toISOString() : null,
+                lastBodySyncAt: r.lastBodySyncAt ? new Date(r.lastBodySyncAt).toISOString() : null,
+                updatedAt: new Date(r.updatedAt).toISOString(),
+                live: r.lastBodySyncAt ? now - r.lastBodySyncAt < LIVE_MS : false,
             })),
         },
     });
@@ -110,68 +64,75 @@ sessions.get("/:id", async (c) => {
     if (!gate.allowed) {
         return getBaseResponse({ success: false, status: 403, error: "trial_ended" });
     }
-    const db = getDb();
 
-    const approvals = await db
-        .select({
-            id: pendingApprovals.id,
-            deviceId: pendingApprovals.deviceId,
-            action: pendingApprovals.action,
-            resources: pendingApprovals.resources,
-            message: pendingApprovals.message,
-        })
-        .from(pendingApprovals)
-        .innerJoin(devices, eq(pendingApprovals.deviceId, devices.id))
-        .where(
-            and(
-                eq(pendingApprovals.sessionId, id),
-                eq(devices.userId, userId),
-                eq(pendingApprovals.status, "open"),
-            ),
-        )
-        .orderBy(desc(pendingApprovals.createdAt));
+    const approvals = await d1All<{
+        id: string;
+        deviceId: string;
+        action: string;
+        resources: string;
+        message: string | null;
+    }>(
+        `SELECT a.id, a.device_id AS deviceId, a.action, a.resources, a.message
+         FROM pending_approvals a
+         INNER JOIN devices d ON d.id = a.device_id
+         WHERE a.session_id = ? AND a.user_id = ? AND a.status = 'open'
+         ORDER BY a.created_at DESC`,
+        id,
+        userId,
+    );
 
-    const meta = await db
-        .select({
-            title: sessionsMeta.title,
-            status: sessionsMeta.status,
-            deviceId: sessionsMeta.deviceId,
-            agent: sessionsMeta.agent,
-            model: sessionsMeta.model,
-            cost: sessionsMeta.cost,
-            lastInput: sessionsMeta.lastInput,
-            lastOutput: sessionsMeta.lastOutput,
-            lastReasoning: sessionsMeta.lastReasoning,
-            lastCacheRead: sessionsMeta.lastCacheRead,
-            lastCacheWrite: sessionsMeta.lastCacheWrite,
-            msgUser: sessionsMeta.msgUser,
-            msgAssistant: sessionsMeta.msgAssistant,
-            sessionCreatedAt: sessionsMeta.sessionCreatedAt,
-            lastSyncAt: sessionsMeta.lastSyncAt,
-            parentId: sessionsMeta.parentId,
-            deviceLastSeenAt: devices.lastSeenAt,
-            deviceLabel: devices.label,
-        })
-        .from(sessionsMeta)
-        .innerJoin(devices, eq(sessionsMeta.deviceId, devices.id))
-        .where(and(eq(sessionsMeta.id, id), eq(sessionsMeta.userId, userId)));
-    if (meta.length === 0) {
+    const meta = await d1First<{
+        title: string;
+        status: string;
+        deviceId: string;
+        agent: string | null;
+        model: string | null;
+        cost: number | null;
+        lastInput: number | null;
+        lastOutput: number | null;
+        lastReasoning: number | null;
+        lastCacheRead: number | null;
+        lastCacheWrite: number | null;
+        msgUser: number | null;
+        msgAssistant: number | null;
+        sessionCreatedAt: number | null;
+        lastSyncAt: number | null;
+        parentId: string | null;
+        deviceLastSeenAt: number | null;
+        deviceLabel: string | null;
+    }>(
+        `SELECT m.title, m.status, m.device_id AS deviceId, m.agent, m.model, m.cost,
+                m.last_input AS lastInput, m.last_output AS lastOutput, m.last_reasoning AS lastReasoning,
+                m.last_cache_read AS lastCacheRead, m.last_cache_write AS lastCacheWrite,
+                m.msg_user AS msgUser, m.msg_assistant AS msgAssistant,
+                m.session_created_at AS sessionCreatedAt, m.last_sync_at AS lastSyncAt, m.parent_id AS parentId,
+                d.last_seen_at AS deviceLastSeenAt, d.label AS deviceLabel
+         FROM sessions_meta m
+         LEFT JOIN devices d ON d.id = m.device_id
+         WHERE m.id = ? AND m.user_id = ?`,
+        id,
+        userId,
+    );
+    if (!meta) {
         return getBaseResponse({ success: false, status: 404, error: "session not found" });
     }
 
     // 명령 대상 후보 = 이 세션을 가진 내 기기 중 활성(heartbeat 2분)
-    const locationRows = await db
-        .select({ deviceId: sessionLocations.deviceId, label: devices.label, lastSeenAt: devices.lastSeenAt })
-        .from(sessionLocations)
-        .innerJoin(devices, eq(sessionLocations.deviceId, devices.id))
-        .where(and(eq(sessionLocations.tabId, id), eq(devices.userId, userId), isNull(devices.unlinkedAt)));
+    const locationRows = await d1All<{ deviceId: string; label: string; lastSeenAt: number | null }>(
+        `SELECT l.device_id AS deviceId, d.label, d.last_seen_at AS lastSeenAt
+         FROM session_locations l
+         INNER JOIN devices d ON d.id = l.device_id
+         WHERE l.tab_id = ? AND d.user_id = ? AND d.unlinked_at IS NULL`,
+        id,
+        userId,
+    );
     const now = Date.now();
     const targets = locationRows
         .map((r) => ({
             deviceId: r.deviceId,
             label: r.label,
-            lastSeenAt: r.lastSeenAt?.toISOString() ?? null,
-            active: r.lastSeenAt ? now - r.lastSeenAt.getTime() < ACTIVE_MS : false,
+            lastSeenAt: r.lastSeenAt ? new Date(r.lastSeenAt).toISOString() : null,
+            active: r.lastSeenAt ? now - r.lastSeenAt < ACTIVE_MS : false,
         }))
         .sort((a, b) => {
             if (a.active !== b.active) {
@@ -181,69 +142,69 @@ sessions.get("/:id", async (c) => {
         });
 
     // 위치 행이 없는 기존 세션도 현재 호스트가 살아 있으면 후보에 포함
-    const hostSeen = meta[0].deviceLastSeenAt;
-    const hostActive = hostSeen ? now - hostSeen.getTime() < ACTIVE_MS : false;
-    if (hostActive && !targets.some((t) => t.deviceId === meta[0].deviceId)) {
+    const hostSeen = meta.deviceLastSeenAt;
+    const hostActive = hostSeen ? now - hostSeen < ACTIVE_MS : false;
+    if (hostActive && !targets.some((t) => t.deviceId === meta.deviceId)) {
         targets.unshift({
-            deviceId: meta[0].deviceId,
-            label: meta[0].deviceLabel,
-            lastSeenAt: hostSeen?.toISOString() ?? null,
+            deviceId: meta.deviceId,
+            label: meta.deviceLabel ?? meta.deviceId.slice(0, 8),
+            lastSeenAt: hostSeen ? new Date(hostSeen).toISOString() : null,
             active: true,
         });
     }
     const activeTargets = targets.filter((t) => t.active);
     const defaultTarget =
-        activeTargets.find((t) => t.deviceId === meta[0].deviceId)?.deviceId ?? activeTargets[0]?.deviceId ?? null;
+        activeTargets.find((t) => t.deviceId === meta.deviceId)?.deviceId ?? activeTargets[0]?.deviceId ?? null;
 
-    // 원천은 raw(session_message / session_part). 최신 화면 행 200개까지만.
-    const thread = await readSessionThread(userId, id);
+    // 원천은 SessionRoom DO의 raw(session_message / session_part). 최신 화면 행 200개까지.
+    const thread = await readSessionThread(c.env, id);
 
-    const catalog = await db
-        .select({ payload: modelCatalog.payload })
-        .from(modelCatalog)
-        .where(eq(modelCatalog.deviceId, defaultTarget ?? meta[0].deviceId));
+    const catalog = await d1First<{ payload: string }>(
+        `SELECT payload FROM model_catalog WHERE device_id = ?`,
+        defaultTarget ?? meta.deviceId,
+    );
 
     // 이 세션의 서브에이전트(자식) 목록. 대화 중간이 아니라 옆 목록으로 보여준다.
-    const children = await db
-        .select({
-            id: sessionsMeta.id,
-            title: sessionsMeta.title,
-            lastBodySyncAt: sessionsMeta.lastBodySyncAt,
-        })
-        .from(sessionsMeta)
-        .where(and(eq(sessionsMeta.userId, userId), eq(sessionsMeta.parentId, id)))
-        .orderBy(desc(sessionsMeta.updatedAt));
+    const children = await d1All<{ id: string; title: string; lastBodySyncAt: number | null }>(
+        `SELECT id, title, last_body_sync_at AS lastBodySyncAt
+         FROM sessions_meta
+         WHERE user_id = ? AND parent_id = ?
+         ORDER BY updated_at DESC`,
+        userId,
+        id,
+    );
 
-    const m0 = meta[0];
     return getBaseResponse({
         success: true,
         status: 200,
         data: {
             info: {
                 id,
-                title: m0.title ?? id,
-                status: m0.status ?? "unknown",
-                parentId: m0.parentId ?? null,
-                readOnly: m0.parentId !== null,
-                deviceId: defaultTarget ?? m0.deviceId,
-                agent: m0.agent ?? null,
-                model: m0.model ?? null,
-                lastSyncAt: m0.lastSyncAt?.toISOString() ?? null,
-                deviceLastSeenAt: m0.deviceLastSeenAt?.toISOString() ?? null,
+                title: meta.title ?? id,
+                status: meta.status ?? "unknown",
+                parentId: meta.parentId ?? null,
+                readOnly: meta.parentId !== null,
+                deviceId: defaultTarget ?? meta.deviceId,
+                agent: meta.agent ?? null,
+                model: meta.model ?? null,
+                lastSyncAt: meta.lastSyncAt ? new Date(meta.lastSyncAt).toISOString() : null,
+                deviceLastSeenAt: meta.deviceLastSeenAt
+                    ? new Date(meta.deviceLastSeenAt).toISOString()
+                    : null,
             },
             approvals: approvals.map((a) => ({ ...a, message: a.message ?? null })),
             messages: thread.messages,
             messagesTruncated: thread.truncated,
             stats: {
-                cost: m0.cost ?? null,
-                input: m0.lastInput ?? null,
-                output: m0.lastOutput ?? null,
-                reasoning: m0.lastReasoning ?? null,
-                cacheRead: m0.lastCacheRead ?? null,
-                cacheWrite: m0.lastCacheWrite ?? null,
-                msgUser: m0.msgUser ?? null,
-                msgAssistant: m0.msgAssistant ?? null,
-                createdAt: m0.sessionCreatedAt?.toISOString() ?? null,
+                cost: meta.cost ?? null,
+                input: meta.lastInput ?? null,
+                output: meta.lastOutput ?? null,
+                reasoning: meta.lastReasoning ?? null,
+                cacheRead: meta.lastCacheRead ?? null,
+                cacheWrite: meta.lastCacheWrite ?? null,
+                msgUser: meta.msgUser ?? null,
+                msgAssistant: meta.msgAssistant ?? null,
+                createdAt: meta.sessionCreatedAt ? new Date(meta.sessionCreatedAt).toISOString() : null,
             },
             subagents: children.map((ch) => ({
                 id: ch.id,
@@ -252,7 +213,7 @@ sessions.get("/:id", async (c) => {
             })),
             targets: activeTargets,
             defaultTarget,
-            catalogJson: catalog[0]?.payload ?? null,
+            catalogJson: catalog?.payload ?? null,
         },
     });
 });

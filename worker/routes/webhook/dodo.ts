@@ -1,7 +1,6 @@
 import { Hono } from "hono";
+import { d1First, d1Run } from "../../../lib/d1/client";
 import { optionalEnv, type AppEnv } from "../../../lib/env";
-import { getDb } from "../../../lib/neon/client";
-import { subscriptions } from "../../../lib/neon/schema";
 import { planOf } from "../../../lib/plans";
 import { getBaseResponse } from "../../utils/getBaseResponse";
 
@@ -82,13 +81,13 @@ async function verifySignature(headers: Headers, payload: string, key: CryptoKey
     return false;
 }
 
-function parsePeriodEnd(data: WebhookBody["data"]): Date | null {
+function parsePeriodEnd(data: WebhookBody["data"]): number | null {
     const raw = data?.current_period_end ?? data?.next_billing_date ?? null;
     if (raw === null || raw === undefined) {
         return null;
     }
-    const date = typeof raw === "number" ? new Date(raw * 1000) : new Date(raw);
-    return Number.isNaN(date.getTime()) ? null : date;
+    const ms = typeof raw === "number" ? raw * 1000 : new Date(raw).getTime();
+    return Number.isNaN(ms) ? null : ms;
 }
 
 // 구독 상태 upsert. 유저 매핑은 체크아웃 metadata의 user_id가 진실원천.
@@ -98,41 +97,48 @@ async function upsertSubscription(
         dodoSubscriptionId: string | null;
         status: string;
         interval: string | null;
-        currentPeriodEnd: Date | null;
+        currentPeriodEnd: number | null;
         cancelAtPeriodEnd?: boolean;
         // 구독이 활성화되는 순간 트라이얼을 소진한다.
         // trial_ends_at을 NULL로 두면 게이트가 "트라이얼 미시작"으로 보고 30일을 다시 준다.
         consumeTrial?: boolean;
     },
 ): Promise<void> {
-    const db = getDb();
-    const { cancelAtPeriodEnd, consumeTrial, ...rest } = values;
-    const trialPatch = consumeTrial ? { trialEndsAt: new Date() } : {};
-    await db
-        .insert(subscriptions)
-        .values({
-            userId,
-            planId: "plan-2",
-            syncIntervalSec: planOf("plan-2").syncIntervalSec,
-            ...rest,
-            ...trialPatch,
-            ...(cancelAtPeriodEnd !== undefined ? { cancelAtPeriodEnd } : {}),
-            updatedAt: new Date(),
-        })
-        .onConflictDoUpdate({
-            target: subscriptions.userId,
-            set: {
-                ...rest,
-                // 기존 트라이얼 행을 업그레이드한다. 이 값이 빠지면 유료인데도 Starter 주기로 동기화된다.
-                planId: "plan-2",
-                syncIntervalSec: planOf("plan-2").syncIntervalSec,
-                ...trialPatch,
-                // 해지 예약은 갱신 이벤트가 명시적으로 풀 때만 되돌린다.
-                // 그 외 이벤트에서 undefined면 기존 값을 유지해야 예약이 지워지지 않는다.
-                ...(cancelAtPeriodEnd !== undefined ? { cancelAtPeriodEnd } : {}),
-                updatedAt: new Date(),
-            },
-        });
+    const now = Date.now();
+    const existing = await d1First<{ trial_ends_at: number | null; cancel_at_period_end: number }>(
+        `SELECT trial_ends_at, cancel_at_period_end FROM subscriptions WHERE user_id = ? LIMIT 1`,
+        userId,
+    );
+    // 해지 예약은 웹훅이 명시적으로 보낼 때만 바꾼다. undefined면 기존 값을 유지한다.
+    const trialEndsAt = values.consumeTrial ? now : (existing?.trial_ends_at ?? null);
+    const cancel = values.cancelAtPeriodEnd !== undefined
+        ? (values.cancelAtPeriodEnd ? 1 : 0)
+        : (existing?.cancel_at_period_end ?? 0);
+    await d1Run(
+        `INSERT INTO subscriptions
+            (user_id, plan_id, sync_interval_sec, dodo_subscription_id, status, interval,
+             current_period_end, trial_ends_at, cancel_at_period_end, updated_at)
+         VALUES (?, 'plan-2', ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET
+            plan_id = 'plan-2',
+            sync_interval_sec = excluded.sync_interval_sec,
+            dodo_subscription_id = excluded.dodo_subscription_id,
+            status = excluded.status,
+            interval = excluded.interval,
+            current_period_end = excluded.current_period_end,
+            trial_ends_at = excluded.trial_ends_at,
+            cancel_at_period_end = excluded.cancel_at_period_end,
+            updated_at = excluded.updated_at`,
+        userId,
+        planOf("plan-2").syncIntervalSec,
+        values.dodoSubscriptionId,
+        values.status,
+        values.interval,
+        values.currentPeriodEnd,
+        trialEndsAt,
+        cancel,
+        now,
+    );
 }
 
 const webhookDodo = new Hono<{ Bindings: AppEnv }>();

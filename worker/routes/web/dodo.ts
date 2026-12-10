@@ -1,8 +1,8 @@
 import { Hono } from "hono";
-import { eq, sql } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import { createDodoCheckout, dodoConfigured, setDodoSubscriptionCancel, type BillingInterval } from "../../../lib/dodo";
+import { d1First, d1Run } from "../../../lib/d1/client";
 import { getDb } from "../../../lib/neon/client";
-import { subscriptions } from "../../../lib/neon/schema";
 import type { AppEnv } from "../../../lib/env";
 import type { AuthVariables } from "../../middleware/auth";
 import { getBaseResponse } from "../../utils/getBaseResponse";
@@ -26,11 +26,10 @@ webDodo.post("/checkout", async (c) => {
     }
     // 이미 구독 중이면 새 체크아웃을 만들지 않는다 (중복 결제 방지).
     // 해지 예약 상태여도 기간이 남아 있으면 active이므로 함께 막힌다.
-    const [existing] = await getDb()
-        .select({ status: subscriptions.status })
-        .from(subscriptions)
-        .where(eq(subscriptions.userId, userId))
-        .limit(1);
+    const existing = await d1First<{ status: string | null }>(
+        `SELECT status FROM subscriptions WHERE user_id = ? LIMIT 1`,
+        userId,
+    );
     if (existing?.status === "active") {
         return getBaseResponse({ success: false, status: 409, error: "already_subscribed" });
     }
@@ -72,12 +71,11 @@ webDodo.post("/checkout", async (c) => {
 // 실제 상태 변경은 Dodo 웹훅이 반영한다. 즉시 반영은 웹훅이 늦게 와도 같은 값이라 멱등.
 webDodo.post("/cancel", async (c) => {
     const userId = c.get("userId");
-    const db = getDb();
-    const [row] = await db
-        .select({ dodoSubscriptionId: subscriptions.dodoSubscriptionId, status: subscriptions.status })
-        .from(subscriptions)
-        .where(eq(subscriptions.userId, userId))
-        .limit(1);
+    const row = await d1First<{ dodoSubscriptionId: string | null; status: string | null }>(
+        `SELECT dodo_subscription_id AS dodoSubscriptionId, status
+         FROM subscriptions WHERE user_id = ? LIMIT 1`,
+        userId,
+    );
     if (!row?.dodoSubscriptionId || row.status !== "active") {
         return getBaseResponse({ success: false, status: 409, error: "no active subscription" });
     }
@@ -85,22 +83,22 @@ webDodo.post("/cancel", async (c) => {
     if (!ok) {
         return getBaseResponse({ success: false, status: 502, error: "dodo request failed" });
     }
-    await db
-        .update(subscriptions)
-        .set({ cancelAtPeriodEnd: true, updatedAt: new Date() })
-        .where(eq(subscriptions.userId, userId));
+    await d1Run(
+        `UPDATE subscriptions SET cancel_at_period_end = 1, updated_at = ? WHERE user_id = ?`,
+        Date.now(),
+        userId,
+    );
     return getBaseResponse({ success: true, status: 200 });
 });
 
 // 취소 예약 해제 (자동 갱신 재개).
 webDodo.post("/resume", async (c) => {
     const userId = c.get("userId");
-    const db = getDb();
-    const [row] = await db
-        .select({ dodoSubscriptionId: subscriptions.dodoSubscriptionId, status: subscriptions.status })
-        .from(subscriptions)
-        .where(eq(subscriptions.userId, userId))
-        .limit(1);
+    const row = await d1First<{ dodoSubscriptionId: string | null; status: string | null }>(
+        `SELECT dodo_subscription_id AS dodoSubscriptionId, status
+         FROM subscriptions WHERE user_id = ? LIMIT 1`,
+        userId,
+    );
     if (!row?.dodoSubscriptionId || row.status !== "active") {
         return getBaseResponse({ success: false, status: 409, error: "no subscription" });
     }
@@ -108,10 +106,11 @@ webDodo.post("/resume", async (c) => {
     if (!ok) {
         return getBaseResponse({ success: false, status: 502, error: "dodo request failed" });
     }
-    await db
-        .update(subscriptions)
-        .set({ cancelAtPeriodEnd: false, updatedAt: new Date() })
-        .where(eq(subscriptions.userId, userId));
+    await d1Run(
+        `UPDATE subscriptions SET cancel_at_period_end = 0, updated_at = ? WHERE user_id = ?`,
+        Date.now(),
+        userId,
+    );
     return getBaseResponse({ success: true, status: 200 });
 });
 

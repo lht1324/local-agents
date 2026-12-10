@@ -58,8 +58,49 @@ function json(value: unknown, status = 200): Response {
     });
 }
 
+// 웹 화면이 쓰는 필드만 남긴다. 원본 data를 그대로 내리면 한 번에 수 MB가 된다.
+// user는 displayText, assistant는 content, compaction은 summary만.
+function compactMessageData(type: string, raw: string): string {
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(raw);
+    } catch {
+        return "{}";
+    }
+    if (!parsed || typeof parsed !== "object") {
+        return "{}";
+    }
+    const record = parsed as Record<string, unknown>;
+    if (type === "user") {
+        const metadata =
+            record.metadata && typeof record.metadata === "object"
+                ? (record.metadata as Record<string, unknown>)
+                : {};
+        return JSON.stringify({ metadata: { displayText: metadata.displayText ?? null } });
+    }
+    if (type === "assistant") {
+        return JSON.stringify({ content: Array.isArray(record.content) ? record.content : [] });
+    }
+    if (type === "compaction") {
+        return JSON.stringify({ summary: record.summary ?? null });
+    }
+    return "{}";
+}
+
+function hasInlineContent(raw: string): boolean {
+    try {
+        const parsed = JSON.parse(raw) as { content?: unknown };
+        return Array.isArray(parsed?.content) && parsed.content.length > 0;
+    } catch {
+        return false;
+    }
+}
+
 export class SessionRoom implements DurableObject {
-    constructor(private readonly ctx: DurableObjectState) {
+    private readonly ctx: DurableObjectState;
+
+    constructor(ctx: DurableObjectState) {
+        this.ctx = ctx;
         this.ensureSchema();
     }
 
@@ -74,6 +115,9 @@ export class SessionRoom implements DurableObject {
             }
             if (url.pathname === "/recent") {
                 return this.recent(url);
+            }
+            if (url.pathname === "/thread") {
+                return this.thread(url);
             }
             if (url.pathname === "/version") {
                 return this.version();
@@ -376,6 +420,49 @@ export class SessionRoom implements DurableObject {
         });
     }
 
+    // 웹 스레드용. 최신 원본 행을 화면 필드만 남겨 내리고,
+    // inline content가 빈 assistant 행의 파트(text/tool)를 붙인다.
+    private thread(url: URL): Response {
+        const limit = Math.min(500, Math.max(1, Number(url.searchParams.get("limit") ?? 400)));
+        const sql = this.ctx.storage.sql;
+        const rows = sql
+            .exec(
+                `SELECT id, type, time_created AS timeCreated, data
+                 FROM session_message
+                 ORDER BY time_created DESC, id DESC
+                 LIMIT ?`,
+                limit,
+            )
+            .toArray() as unknown as { id: string; type: string; timeCreated: number; data: string }[];
+        const messages = rows.map((row) => ({
+            id: row.id,
+            type: row.type,
+            timeCreated: row.timeCreated,
+            data: compactMessageData(row.type, row.data),
+        }));
+        const needsParts = messages
+            .filter((message) => message.type === "assistant" && !hasInlineContent(message.data))
+            .map((message) => message.id);
+
+        const parts: { messageId: string; data: string }[] = [];
+        // IN (...) bound parameter 100개 제한. 90개씩 끊는다.
+        for (let index = 0; index < needsParts.length; index += 90) {
+            const chunk = needsParts.slice(index, index + 90);
+            const placeholders = chunk.map(() => "?").join(",");
+            const fetched = sql
+                .exec(
+                    `SELECT message_id AS messageId, data
+                     FROM session_part
+                     WHERE message_id IN (${placeholders}) AND type IN ('text', 'tool')
+                     ORDER BY message_id, ordinal`,
+                    ...chunk,
+                )
+                .toArray() as unknown as { messageId: string; data: string }[];
+            parts.push(...fetched);
+        }
+        return json({ messages, parts });
+    }
+
     private version(): Response {
         const row = this.ctx.storage.sql
             .exec(`SELECT message_id AS id, at FROM session_version WHERE id = 1`)
@@ -393,7 +480,7 @@ export class SessionRoom implements DurableObject {
                         provider, updated_at AS updatedAt, device_id AS deviceId
                  FROM session_state WHERE id = 1`,
             )
-            .toArray()[0] as SessionStateRow | undefined;
+            .toArray()[0] as unknown as SessionStateRow | undefined;
         return row ?? null;
     }
 }

@@ -1,14 +1,5 @@
 import { Hono } from "hono";
-import { and, eq, inArray, isNull, or } from "drizzle-orm";
-import { getDb } from "../../../lib/neon/client";
-import {
-    commands,
-    deviceTokens,
-    devices,
-    pendingApprovals,
-    sessionLocations,
-    sessionsMeta,
-} from "../../../lib/neon/schema";
+import { d1First, d1Run } from "../../../lib/d1/client";
 import type { AppEnv } from "../../../lib/env";
 import type { AuthVariables } from "../../middleware/auth";
 import { getBaseResponse } from "../../utils/getBaseResponse";
@@ -16,8 +7,8 @@ import { getBaseResponse } from "../../utils/getBaseResponse";
 const webDevices = new Hono<{ Bindings: AppEnv; Variables: AuthVariables }>();
 
 // 웹에서 기기 해제. 세션 주인의 기기만 대상 (남의 기기 불가).
-// 행을 지우지 않는다: 7개 테이블이 devices.id를 참조하고, 과거 세션의 출처와 명령 라우팅 정보를
-// 보존해야 한다. 해제 = 토큰 revoke + unlinked_at 기록 + 목록에서 숨김.
+// 행을 지우지 않는다: 과거 세션의 출처와 명령 라우팅 정보를 보존해야 한다.
+// 해제 = 토큰 revoke + unlinked_at 기록 + 목록에서 숨김.
 // 그 기기에 남은 대기 명령·승인은 실행될 수 없으므로 만료시킨다.
 webDevices.delete("/", async (c) => {
     const userId = c.get("userId");
@@ -25,42 +16,31 @@ webDevices.delete("/", async (c) => {
     if (!deviceId) {
         return getBaseResponse({ success: false, status: 400, error: "deviceId required" });
     }
-    const db = getDb();
-    const [row] = await db
-        .select({ id: devices.id })
-        .from(devices)
-        .where(and(eq(devices.id, deviceId), eq(devices.userId, userId), isNull(devices.unlinkedAt)))
-        .limit(1);
+    const row = await d1First<{ id: string }>(
+        `SELECT id FROM devices
+         WHERE id = ? AND user_id = ? AND unlinked_at IS NULL
+         LIMIT 1`,
+        deviceId,
+        userId,
+    );
     if (!row) {
         return getBaseResponse({ success: false, status: 404, error: "device not found" });
     }
-    const now = new Date();
-    await db
-        .update(deviceTokens)
-        .set({ revokedAt: now })
-        .where(and(eq(deviceTokens.deviceId, deviceId), isNull(deviceTokens.revokedAt)));
-    await db
-        .update(commands)
-        .set({ status: "expired", doneAt: now, result: "device unlinked" })
-        .where(and(eq(commands.deviceId, deviceId), or(eq(commands.status, "pending"), eq(commands.status, "delivered"))));
-    await db
-        .delete(pendingApprovals)
-        .where(and(eq(pendingApprovals.deviceId, deviceId), eq(pendingApprovals.userId, userId)));
-    await db
-        .delete(sessionLocations)
-        .where(
-            and(
-                eq(sessionLocations.deviceId, deviceId),
-                inArray(
-                    sessionLocations.tabId,
-                    db.select({ id: sessionsMeta.id }).from(sessionsMeta).where(eq(sessionsMeta.userId, userId)),
-                ),
-            ),
-        );
-    await db
-        .update(devices)
-        .set({ unlinkedAt: now })
-        .where(and(eq(devices.id, deviceId), eq(devices.userId, userId)));
+    const now = Date.now();
+    await d1Run(
+        `UPDATE device_tokens SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL`,
+        now,
+        deviceId,
+    );
+    await d1Run(
+        `UPDATE commands SET status = 'expired', done_at = ?, result = 'device unlinked'
+         WHERE device_id = ? AND status IN ('pending', 'delivered')`,
+        now,
+        deviceId,
+    );
+    await d1Run(`DELETE FROM pending_approvals WHERE device_id = ? AND user_id = ?`, deviceId, userId);
+    await d1Run(`DELETE FROM session_locations WHERE device_id = ?`, deviceId);
+    await d1Run(`UPDATE devices SET unlinked_at = ? WHERE id = ? AND user_id = ?`, now, deviceId, userId);
     return getBaseResponse({ success: true, status: 200, data: { deviceId } });
 });
 

@@ -1,9 +1,7 @@
 import { Hono } from "hono";
 import { randomUUID } from "node:crypto";
-import { and, eq, isNull } from "drizzle-orm";
 import { checkBillingGate } from "../../../lib/billing";
-import { getDb } from "../../../lib/neon/client";
-import { commands, devices, sessionsMeta } from "../../../lib/neon/schema";
+import { d1First, d1Run } from "../../../lib/d1/client";
 import type { AppEnv } from "../../../lib/env";
 import type { AuthVariables } from "../../middleware/auth";
 import { notifyInBackground } from "../../notify";
@@ -41,17 +39,17 @@ commandsRoute.post("/", async (c) => {
         return getBaseResponse({ success: false, status: 400, error: "type is required" });
     }
 
-    const db = getDb();
-    const target = await db
-        .select({ lastSeenAt: devices.lastSeenAt })
-        .from(devices)
-        .where(and(eq(devices.id, body.deviceId), eq(devices.userId, userId), isNull(devices.unlinkedAt)))
-        .limit(1);
-    if (target.length === 0) {
+    const target = await d1First<{ lastSeenAt: number | null }>(
+        `SELECT last_seen_at AS lastSeenAt FROM devices
+         WHERE id = ? AND user_id = ? AND unlinked_at IS NULL
+         LIMIT 1`,
+        body.deviceId,
+        userId,
+    );
+    if (!target) {
         return getBaseResponse({ success: false, status: 404, error: "device not found" });
     }
-    const lastSeen = target[0].lastSeenAt;
-    if (!lastSeen || Date.now() - lastSeen.getTime() > ACTIVE_MS) {
+    if (!target.lastSeenAt || Date.now() - target.lastSeenAt > ACTIVE_MS) {
         return getBaseResponse({ success: false, status: 409, error: "device is not active" });
     }
 
@@ -64,27 +62,32 @@ commandsRoute.post("/", async (c) => {
         tabId = null;
     }
     if (tabId) {
-        const owned = await db
-            .select({ id: sessionsMeta.id })
-            .from(sessionsMeta)
-            .where(and(eq(sessionsMeta.id, tabId), eq(sessionsMeta.userId, userId)))
-            .limit(1);
-        if (owned.length === 0) {
+        const owned = await d1First<{ id: string }>(
+            `SELECT id FROM sessions_meta WHERE id = ? AND user_id = ? LIMIT 1`,
+            tabId,
+            userId,
+        );
+        if (!owned) {
             return getBaseResponse({ success: false, status: 404, error: "session not found" });
         }
     }
 
+    const now = Date.now();
     const id = randomUUID();
-    await db.insert(commands).values({
+    await d1Run(
+        `INSERT INTO commands
+            (id, user_id, device_id, tab_id, type, payload, status, idempotency_key, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
         id,
         userId,
-        deviceId: body.deviceId,
+        body.deviceId,
         tabId,
-        type: body.type,
-        payload: payloadText,
-        idempotencyKey: randomUUID(),
-        expiresAt: new Date(Date.now() + EXPIRES_IN_MS),
-    });
+        body.type,
+        payloadText,
+        randomUUID(),
+        now + EXPIRES_IN_MS,
+        now,
+    );
     // 대상 기기가 붙어 있으면 즉시 받는다. 없으면 다음 폴링이 가져간다.
     notifyInBackground(c.executionCtx, userId, { kind: "command", tabId: tabId ?? undefined, id });
     return getBaseResponse({ success: true, status: 201, data: { id, status: "pending" } });

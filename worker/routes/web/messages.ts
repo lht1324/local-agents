@@ -1,13 +1,12 @@
 import { Hono } from "hono";
-import { and, desc, eq } from "drizzle-orm";
-import { getDb } from "../../../lib/neon/client";
-import { cloudTabs, commands, devices, sessionsMeta } from "../../../lib/neon/schema";
-import { readSessionThread, sessionThreadVersion } from "../../utils/sessionThread";
+import { d1First } from "../../../lib/d1/client";
 import type { AppEnv } from "../../../lib/env";
 import type { AuthVariables } from "../../middleware/auth";
 import { getBaseResponse } from "../../utils/getBaseResponse";
+import { readSessionThread, sessionThreadVersion } from "../../utils/sessionThread";
 
 // 상세 화면 5초 폴링: 스레드 + presence + 마지막 명령 결과
+// 스레드는 SessionRoom DO, presence/명령은 D1 레지스트리.
 const messages = new Hono<{ Bindings: AppEnv; Variables: AuthVariables }>();
 
 messages.get("/", async (c) => {
@@ -16,30 +15,43 @@ messages.get("/", async (c) => {
     if (!tabId) {
         return getBaseResponse({ success: false, status: 400, error: "tabId is required" });
     }
-    const db = getDb();
-    // 원천은 raw(session_message / session_part). 최신 화면 행 200개까지만.
+
+    // 소유 확인 + presence. 남의 세션 본문을 DO에서 읽지 않도록 먼저 막는다.
+    const meta = await d1First<{ lastSyncAt: number | null; deviceLastSeenAt: number | null }>(
+        `SELECT m.last_sync_at AS lastSyncAt, d.last_seen_at AS deviceLastSeenAt
+         FROM sessions_meta m
+         LEFT JOIN devices d ON d.id = m.device_id
+         WHERE m.id = ? AND m.user_id = ?
+         LIMIT 1`,
+        tabId,
+        userId,
+    );
+    if (!meta) {
+        return getBaseResponse({ success: false, status: 404, error: "session not found" });
+    }
+
     // 변경이 없으면 행 데이터를 읽지 않는다 (폴링 비용 절감).
     const previousVersion = c.req.query("version") ?? null;
-    const version = await sessionThreadVersion(userId, tabId);
+    const version = await sessionThreadVersion(c.env, tabId);
     const unchanged = previousVersion !== null && previousVersion === version;
     const thread = unchanged
         ? { messages: [], truncated: false }
-        : await readSessionThread(userId, tabId);
+        : await readSessionThread(c.env, tabId);
 
-    const seen = await db
-        .select({ lastSeenAt: devices.lastSeenAt, lastSyncAt: sessionsMeta.lastSyncAt })
-        .from(devices)
-        .innerJoin(cloudTabs, eq(cloudTabs.deviceId, devices.id))
-        .innerJoin(sessionsMeta, eq(sessionsMeta.id, cloudTabs.id))
-        .where(and(eq(cloudTabs.id, tabId), eq(cloudTabs.userId, userId)))
-        .limit(1);
-
-    const lastCmd = await db
-        .select({ type: commands.type, status: commands.status, result: commands.result, createdAt: commands.createdAt })
-        .from(commands)
-        .where(and(eq(commands.tabId, tabId), eq(commands.userId, userId)))
-        .orderBy(desc(commands.createdAt))
-        .limit(1);
+    const lastCmd = await d1First<{
+        type: string;
+        status: string;
+        result: string | null;
+        createdAt: number;
+    }>(
+        `SELECT type, status, result, created_at AS createdAt
+         FROM commands
+         WHERE tab_id = ? AND user_id = ?
+         ORDER BY created_at DESC
+         LIMIT 1`,
+        tabId,
+        userId,
+    );
 
     return getBaseResponse({
         success: true,
@@ -49,14 +61,14 @@ messages.get("/", async (c) => {
             truncated: thread.truncated,
             version,
             unchanged,
-            deviceLastSeenAt: seen[0]?.lastSeenAt?.toISOString() ?? null,
-            lastSyncAt: seen[0]?.lastSyncAt?.toISOString() ?? null,
-            lastCommand: lastCmd[0]
+            deviceLastSeenAt: meta.deviceLastSeenAt ? new Date(meta.deviceLastSeenAt).toISOString() : null,
+            lastSyncAt: meta.lastSyncAt ? new Date(meta.lastSyncAt).toISOString() : null,
+            lastCommand: lastCmd
                 ? {
-                      type: lastCmd[0].type,
-                      status: lastCmd[0].status,
-                      result: lastCmd[0].result,
-                      createdAt: lastCmd[0].createdAt?.toISOString() ?? null,
+                      type: lastCmd.type,
+                      status: lastCmd.status,
+                      result: lastCmd.result,
+                      createdAt: lastCmd.createdAt ? new Date(lastCmd.createdAt).toISOString() : null,
                   }
                 : null,
         },
