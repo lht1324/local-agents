@@ -259,7 +259,10 @@ function graphicalEnv(cb: (env: NodeJS.ProcessEnv | null) => void): void {
                 key === "WAYLAND_DISPLAY" ||
                 key === "XAUTHORITY" ||
                 key === "DBUS_SESSION_BUS_ADDRESS" ||
-                key === "XDG_RUNTIME_DIR"
+                key === "XDG_RUNTIME_DIR" ||
+                key === "XDG_SESSION_TYPE" ||
+                key === "XDG_CURRENT_DESKTOP" ||
+                key === "XDG_SESSION_DESKTOP"
             ) {
                 env[key] = line.slice(index + 1);
             }
@@ -339,13 +342,25 @@ function restartApp(): void {
 }
 
 function launchDesktop(): void {
-    try {
-        const child = spawn("opencode-desktop", [], { detached: true, stdio: "ignore" });
-        child.unref();
-        console.log("app restarted (opencode-desktop)");
-    } catch (err) {
-        console.error(`app restart failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
+    // 데몬 서비스는 부팅 직후 DISPLAY/WAYLAND_DISPLAY 없이 시작될 수 있다.
+    // 대화상자와 같은 방식으로 user manager의 그래픽 환경을 읽어 자식에 넘긴다.
+    graphicalEnv((env) => {
+        const childEnv = env ?? { ...process.env };
+        try {
+            const child = spawn("opencode-desktop", [], {
+                detached: true,
+                stdio: "ignore",
+                env: childEnv,
+            });
+            child.on("error", (err) => {
+                console.error(`app restart failed: ${err.message}`);
+            });
+            child.unref();
+            console.log("app restarted (opencode-desktop)");
+        } catch (err) {
+            console.error(`app restart failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+    });
 }
 
 function appleString(value: string): string {
