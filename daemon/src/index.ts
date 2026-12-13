@@ -7,12 +7,11 @@ import { forkAndRegister } from "./fork";
 import { ensureServer, killOwned, type ManagedServer } from "./serve";
 import { syncSessions } from "./sessions";
 import { syncCatalog } from "./catalog";
-import { backfillMissing, syncCurrentSessions, syncMessages } from "./messages";
 import { startSubscription, type BusEvent } from "./subscribe";
 import { downloadSession, linkSession, listShared, listShares, shareSession, syncShared, uploadSession } from "./rawsync";
 import { queueNotice } from "./notice";
 import { queueRestartPrompt, shutdownPrompts } from "./appPrompt";
-import { checkboxPick, dumpTab, listVersions, pullVersion, pushTabs, radioPick, syncOneTab } from "./handoff";
+import { checkboxPick, radioPick } from "./pick";
 import {
     countAll,
     countNewer,
@@ -144,132 +143,6 @@ async function ensureAuth(): Promise<{ deviceId: string; userId: string; token: 
         throw new Error(`cloud rejected auth check: ${res.status}`);
     }
     return { deviceId: state.deviceId, userId: state.userId, token: state.token };
-}
-
-async function onPush(ids: string[]): Promise<void> {
-    await ensureAuth();
-    const server = await ensureServer();
-    const clean = ids.filter((a) => a !== "--all" && a !== "--jaeholee");
-    const all = ids.includes("--all");
-    let targets = clean;
-    if (targets.length === 0 && !all) {
-        const body = (await apiGet(server, "/session")) as
-            | { data?: { id: string; time?: { updated?: number } }[] }
-            | { id: string; time?: { updated?: number } }[];
-        const list = (Array.isArray(body) ? body : (body.data ?? [])).filter((s) => typeof s.id === "string");
-        const sorted = [...list].sort((a, b) => (b.time?.updated ?? 0) - (a.time?.updated ?? 0));
-        if (sorted.length === 0) {
-            console.log("no tabs.");
-            return;
-        }
-        const titles: string[] = [];
-        const dirties: number[] = [];
-        for (const s of sorted) {
-            let title: string | null = null;
-            try {
-                const detail = (await apiGet(server, `/session/${s.id}`)) as { data?: { title?: string } } | { title?: string };
-                const row = (detail as { data?: { title?: string } }).data ?? detail;
-                title = (row as { title?: string }).title ?? null;
-            } catch {
-                // id로 표시
-            }
-            titles.push(title ?? s.id);
-            let dirty = 0;
-            try {
-                // DB에서 push mark 읽기
-                const versions = await listVersions();
-                const v = versions.find((x) => x.tabId === s.id);
-                const mark = v?.pushMarkAt && v?.pushMarkId ? { at: v.pushMarkAt, id: v.pushMarkId } : null;
-                dirty = mark ? countNewer(s.id, mark.at, mark.id) : countAll(s.id);
-            } catch {
-                // 0으로 표시
-            }
-            dirties.push(dirty);
-        }
-        console.log("Pick tabs to push (space: toggle, a: all, n: none, Esc: cancel, Enter: confirm):");
-        const picked = await checkboxPick(
-            [...titles.map((t, i) => `${t} (${dirties[i]} new)`), "Not now"],
-            titles.map(() => false),
-        );
-        targets = picked.filter((i) => i < sorted.length).map((i) => sorted[i].id);
-        if (picked.includes(titles.length) || targets.length === 0) {
-            console.log("Nothing picked.");
-            return;
-        }
-    } else if (all) {
-        const body = (await apiGet(server, "/session")) as { data?: { id: string }[] } | { id: string }[];
-        const list = Array.isArray(body) ? body : (body.data ?? []);
-        targets = list.map((s) => s.id).filter((id) => typeof id === "string");
-    }
-    const result = await pushTabs(server, targets);
-    // 같은 동작 1회에 거울 DB도 채운다. 자동과 겹치지만 단일 상태가 우선.
-    await backfillMissing(server, targets);
-    console.log(`Done: ${result.pushed} tabs pushed and synced.`);
-}
-
-async function onPull(): Promise<void> {
-    await ensureAuth();
-    const versions = await listVersions();
-    // 탭별 최신 1건으로 묶어 수정일 내림차순. 받은 건(내 기기) 숨김.
-    const state = readState();
-    const mine = state?.deviceId ?? "";
-    const latest = new Map<string, (typeof versions)[number]>();
-    for (const v of versions) {
-        // 받은 건 숨김. 단 로컬에 탭이 없으면(지웠으면) 다시 보여준다.
-        if (v.receivedBy === mine && sessionExists(v.tabId)) {
-            continue;
-        }
-        const cur = latest.get(v.tabId);
-        if (!cur || (v.createdAt ?? "") > (cur.createdAt ?? "")) {
-            latest.set(v.tabId, v);
-        }
-    }
-    const tabs = [...latest.values()].sort((a, b) => (b.createdAt ?? "").localeCompare(a.createdAt ?? ""));
-    if (tabs.length === 0) {
-        console.log("Nothing to pull.");
-        return;
-    }
-    console.log("Pick tabs to pull (space: toggle, a: all, n: none, Esc: cancel, Enter: confirm):");
-    const labels = tabs.map((v) => {
-        const name = v.title ?? v.tabId.slice(0, 12);
-        if (v.userMsgs == null && v.aiMsgs == null) {
-            return `${name} (${v.rowCount} rows)`;
-        }
-        const local = sessionExists(v.tabId) ? localRoleCounts(v.tabId) : null;
-        const du = Math.max(0, (v.userMsgs ?? 0) - (local?.user ?? 0));
-        const da = Math.max(0, (v.aiMsgs ?? 0) - (local?.ai ?? 0));
-        return `${name} (AI +${da} · User +${du})`;
-    });
-    const picked = await checkboxPick(
-        labels,
-        tabs.map((_, i) => i === 0),
-    );
-    if (picked.length === 0) {
-        console.log("Nothing picked.");
-        return;
-    }
-    for (const n of picked) {
-        const version = tabs[n] ?? tabs[0];
-        // diff 모델: epoch 가드 대신 충돌 판정. 새 메시지만 적용된다.
-        const dir = await resolveTabDir(version.remote ?? null, version.title ?? version.tabId);
-        if (!dir) {
-            console.log(`Skipped ${version.title ?? version.tabId}: no folder.`);
-            continue;
-        }
-        const applied = await pullVersion(version);
-        if (applied.conflict) {
-            console.log(`Conflict on ${version.title ?? version.tabId}: ${applied.conflictMessage}`);
-            console.log("Resolve manually before pulling again.");
-            continue;
-        }
-        try {
-            setTabDirectory(version.tabId, dir);
-        } catch {
-            // 폴더 지정 실패해도 내용은 들어감
-        }
-        console.log(applied.created ? `Created new tab ${applied.title} in ${dir}.` : `Updated local tab ${applied.title} (${dir}).`);
-        console.log(`Done: ${applied.messages} messages, ${applied.parts} parts applied.`);
-    }
 }
 
 // 1회성 share/link 진행률. n/전체만 보여준다.
@@ -570,19 +443,6 @@ async function resolveTabDir(remote: string | null, label: string): Promise<stri
     return target;
 }
 
-async function onDump(sessionID: string | undefined): Promise<void> {
-    if (!sessionID) {
-        throw new Error("usage: localagents dump <session-id>");
-    }
-    const state = readState();
-    if (!state) {
-        throw new Error("not logged in. run `localagents login` first");
-    }
-    const server = await ensureServer();
-    const result = await dumpTab(server, state.userId, sessionID);
-    console.log(`dumped: ${result.key} (${result.bytes} bytes)`);
-}
-
 async function onWhoami(): Promise<void> {
     const state = readState();
     if (!state?.token) {
@@ -807,81 +667,12 @@ async function onLogin(): Promise<void> {
     }
     writeState({ deviceId, userId, token: received.token });
     console.log(`logged in: ${deviceId} (${host.label})`);
-    // 첫 동기화. 웹에 세션이 바로 뜨게 한다. 실패해도 로그인은 유효, 수동 sync로 메움.
+    // 첫 동기화. 웹에 세션이 바로 뜨게 한다. 실패해도 로그인은 유효하다.
     try {
         await onHeartbeat();
         const syncedServer = await ensureServer();
         const sessions = await syncSessions(syncedServer, true);
-        // 조건부 backfill. 전부 보여주고 없는 것만 기본 체크. DB 유무는 표시만.
-        const listed = (await cloudGet("/api/daemon/sync")) as { data?: { tabIds?: string[] } };
-        const have = new Set(Array.isArray(listed.data?.tabIds) ? listed.data.tabIds : []);
-        const body = (await apiGet(syncedServer, "/session")) as { data?: { id: string }[] } | { id: string }[];
-        const all = (Array.isArray(body) ? body : (body.data ?? [])).filter((s) => typeof s.id === "string");
-        let picked: string[] | null = null;
-        if (all.length > 0 && process.stdin.isTTY) {
-            const titles: string[] = [];
-            const flags: boolean[] = [];
-            for (const s of all) {
-                const synced = have.has(s.id);
-                let title: string | null = null;
-                try {
-                    const detail = (await apiGet(syncedServer, `/session/${s.id}`)) as
-                        | { data?: { title?: string } }
-                        | { title?: string };
-                    const row = (detail as { data?: { title?: string } }).data ?? detail;
-                    title = (row as { title?: string }).title ?? null;
-                } catch {
-                    // id로 표시
-                }
-                titles.push(synced ? `${title ?? s.id} (synced)` : (title ?? s.id));
-                flags.push(!synced);
-            }
-            console.log("Pick sessions to sync (space: toggle, a: all, n: none, Esc: cancel, Enter: confirm):");
-            const nums = await checkboxPick([...titles, "Not now"], [...flags, false]);
-            if (nums.includes(titles.length)) {
-                console.log("Nothing picked.");
-                picked = [];
-            } else {
-                picked = nums.filter((i) => i < all.length).map((i) => all[i].id);
-                if (picked.length === 0) {
-                    console.log("Nothing picked.");
-                }
-            }
-        }
-        if (picked === null || picked.length > 0) {
-            const ids = picked ?? all.filter((s) => !have.has(s.id)).map((s) => s.id);
-            const nameOf = new Map<string, string>();
-            for (const sid of ids) {
-                let title: string | null = null;
-                try {
-                    const detail = (await apiGet(syncedServer, `/session/${sid}`)) as
-                        | { data?: { title?: string } }
-                        | { title?: string };
-                    const row = (detail as { data?: { title?: string } }).data ?? detail;
-                    title = (row as { title?: string }).title ?? null;
-                } catch {
-                    // id로 표시
-                }
-                nameOf.set(sid, title ?? sid);
-            }
-            const items = ids.map((sid) => ({ sid, title: nameOf.get(sid) ?? sid }));
-            console.log("Please keep this window open until done.");
-            let done = 0;
-            for (const item of items) {
-                done++;
-                console.log(`(${done}/${items.length}) ${item.title}`);
-                const draw = (frac: number) => {
-                    const pct = Math.floor(frac * 100);
-                    const width = 40;
-                    const filled = Math.round((pct / 100) * width);
-                    process.stdout.write(`\r  ${item.title} [${"#".repeat(filled)}${"-".repeat(width - filled)}] ${pct}%`);
-                };
-                await syncOneTab(syncedServer, userId, item.sid, item.title, item.title, draw);
-            }
-            console.log(`Done: ${items.length} sessions synced.`);
-        } else {
-            console.log(`Done: ${sessions.sessions} sessions found.`);
-        }
+        console.log(`Done: ${sessions.sessions} sessions found.`);
     } catch (err) {
         console.error(`initial sync failed: ${err instanceof Error ? err.message : err}`);
     }
@@ -913,15 +704,6 @@ async function onFork(sessionID: string | undefined): Promise<void> {
     const server = await ensureServer();
     const id = await forkAndRegister(server, sessionID);
     console.log(`forked: ${id}`);
-}
-
-async function onSyncMessages(sessionID: string | undefined): Promise<void> {
-    if (!sessionID) {
-        throw new Error("usage: localagents sync-messages <session-id>");
-    }
-    const server = await ensureServer();
-    const result = await syncMessages(server, sessionID);
-    console.log(`synced: ${result.rows} rows`);
 }
 
 async function onSync(): Promise<void> {
@@ -1039,38 +821,6 @@ function sleep(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// 상주 루프. heartbeat·sync·poll을 주기마다 순서대로. 1개 실패해도 계속.
-async function autoPull(server: DiscoveredServer): Promise<void> {
-    const versions = await listVersions();
-    const state = readState();
-    const mine = state?.deviceId ?? "";
-    const latest = new Map<string, (typeof versions)[number]>();
-    for (const v of versions) {
-        if (v.receivedBy === mine && sessionExists(v.tabId)) {
-            continue;
-        }
-        const cur = latest.get(v.tabId);
-        if (!cur || (v.createdAt ?? "") > (cur.createdAt ?? "")) {
-            latest.set(v.tabId, v);
-        }
-    }
-    for (const v of latest.values()) {
-        if (!sessionExists(v.tabId)) {
-            continue; // 새 탭은 수동 pull (폴더 결정 필요)
-        }
-        try {
-            const applied = await pullVersion(v);
-            if (applied.conflict) {
-                console.log(`auto-pull conflict on ${v.title ?? v.tabId}: ${applied.conflictMessage}`);
-            } else if (applied.messages > 0) {
-                console.log(`auto-pull: ${applied.title} +${applied.messages} messages`);
-            }
-        } catch (err) {
-            // 조용히 실패 (다음 주기에 재시도)
-        }
-    }
-}
-
 async function onRun(): Promise<void> {
     let stopping = false;
     const stop = () => {
@@ -1166,22 +916,8 @@ async function onRun(): Promise<void> {
                 await pushPending(server);
                 await syncSessions(server);
                 await syncCatalog(server);
-                const current = await syncCurrentSessions(server);
                 blocked = false;
                 blockedNotice = false;
-                if (current.sessions > 0) {
-                    console.log(`current-sessions: ${current.sessions} sessions, ${current.rows} rows`);
-                }
-                // auto-pull: 로컬에 이미 있는 탭에 대해 충돌 없는 새 메시지만 자동 적용.
-                try {
-                    await autoPull(server);
-                } catch (err) {
-                    if (isBlocked(err)) {
-                        noteBlocked();
-                    } else {
-                        console.error(`auto-pull failed: ${err instanceof Error ? err.message : err}`);
-                    }
-                }
             } catch (err) {
                 if (isBlocked(err)) {
                     noteBlocked();
@@ -1272,8 +1008,6 @@ Commands:
   share       Start sharing a session (upload once, then auto-sync)
   link        Link this PC to a shared session (download once, then auto-sync)
               link [sessionId] [--dir <path>]
-  push        Upload selected sessions to the cloud (legacy)
-  pull        Download sessions from another PC (legacy)
   uninstall   Remove the background service, files and saved state
 
 Options:
@@ -1308,11 +1042,9 @@ async function main(): Promise<void> {
         "heartbeat",
         "sync",
         "fork",
-        "sync-messages",
         "sync-models",
         "sync-sessions",
         "poll",
-        "dump",
     ]);
     // 숨김 진단 명령. 플래그 없이 치면 없는 명령으로 보인다. run은 unit이 쓰니 예외.
     if (cmd && advanced.has(cmd) && !process.argv.includes("--jaeholee")) {
@@ -1347,8 +1079,6 @@ async function main(): Promise<void> {
         await onSync();
     } else if (cmd === "fork") {
         await onFork(args[1]);
-    } else if (cmd === "sync-messages") {
-        await onSyncMessages(args[1]);
     } else if (cmd === "sync-models") {
         await onSyncModels();
     } else if (cmd === "sync-sessions") {
@@ -1368,16 +1098,10 @@ async function main(): Promise<void> {
             kept.push(rest[i]);
         }
         await onLink(kept[0], dir);
-    } else if (cmd === "push") {
-        await onPush(args.slice(1));
-    } else if (cmd === "pull") {
-        await onPull();
     } else if (cmd === "run") {
         await onRun();
     } else if (cmd === "poll") {
         await pollCommands();
-    } else if (cmd === "dump") {
-        await onDump(args[1]);
     } else {
         if (cmd) {
             console.log(`unknown command: ${cmd}`);

@@ -1,25 +1,13 @@
 {
     // 로컬 개발용 워커 설정. vite.config.ts 의 cloudflare({ configPath }) 가 이 파일을 읽는다.
-    //
-    // prod(wrangler.jsonc)와의 차이는 R2 버킷 이름(local-agents-dev)뿐이다.
-    // remote: true를 쓰면 wrangler가 remote preview session을 만들려 하고,
-    // 토큰이 만료될 때마다 브라우저 인증 탭을 연다. R2는 legacy 경로라
-    // raw 동기화에는 필요 없으므로 dev에서는 로컬 시뮬레이터를 쓴다.
-    //
+    // prod(wrangler.jsonc)와의 차이는 Worker 이름과 D1 database 다.
     // Neon 은 .dev.vars 의 DATABASE_URL 이 development 브랜치를 가리킨다.
-    // 즉 dev 는 prod 와 코드 경로가 같고, 버킷·DB 만 다르다.
     "$schema": "./node_modules/wrangler/config-schema.json",
     "name": "localagents-dev",
     "compatibility_date": "2026-10-30",
     "compatibility_flags": ["nodejs_compat"],
     "main": "./worker/index.ts",
     "observability": { "enabled": true },
-    "r2_buckets": [
-        {
-            "binding": "HANDOFFS_BUCKET",
-            "bucket_name": "local-agents-dev"
-        }
-    ],
     // 세션 본문이 아닌 횡단 데이터(기기/구독/세션 목록/공유/링크/명령)만 담는다.
     "d1_databases": [
         {
@@ -51,10 +39,6 @@
             "new_sqlite_classes": ["SessionRoom"]
         }
     ],
-    "vars": {
-        "R2_ACCOUNT_ID": "9ab5fff4a2988fde61db5d5705759000",
-        "HANDOFFS_BUCKET_NAME": "local-agents-dev"
-    },
     "assets": {
         "binding": "ASSETS",
         "not_found_handling": "single-page-application",

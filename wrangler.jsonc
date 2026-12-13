@@ -6,14 +6,6 @@
     "main": "./worker/index.ts",
     "upload_source_maps": true,
     "observability": { "enabled": true },
-    // R2 바인딩. 서명 자격증명이 없을 때의 중계 경로가 쓴다.
-    // 서명 자격증명(R2_ACCESS_KEY_ID)을 넣으면 presigned URL 로 전환되어 이 바인딩은 쓰이지 않는다.
-    "r2_buckets": [
-        {
-            "binding": "HANDOFFS_BUCKET",
-            "bucket_name": "local-agents"
-        }
-    ],
     // 세션 본문이 아닌 횡단 데이터(기기/구독/세션 목록/공유/링크/명령)만 담는다.
     "d1_databases": [
         {
@@ -45,11 +37,6 @@
             "new_sqlite_classes": ["SessionRoom"]
         }
     ],
-    // 버킷 이름은 var 하나로 결정한다 (dev/prod 는 이 값만 다르다).
-    "vars": {
-        "R2_ACCOUNT_ID": "9ab5fff4a2988fde61db5d5705759000",
-        "HANDOFFS_BUCKET_NAME": "local-agents"
-    },
     "assets": {
         "binding": "ASSETS",
         "not_found_handling": "single-page-application",

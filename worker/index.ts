@@ -18,9 +18,6 @@ import daemonBasic from "./routes/daemon/basic";
 import daemonCommands from "./routes/daemon/commands";
 import daemonHeartbeat from "./routes/daemon/heartbeat";
 import daemonSync from "./routes/daemon/sync";
-import daemonMessages from "./routes/daemon/messages";
-import daemonHandoffs from "./routes/daemon/handoffs";
-import daemonPresign from "./routes/daemon/presign";
 import daemonWs from "./routes/daemon/ws";
 import daemonSessionMessages from "./routes/daemon/sessionMessages";
 import { requireDevice } from "./middleware/device";
@@ -37,12 +34,7 @@ app.use("*", async (c, next) => {
     await next();
 });
 // 본문 크기 상한. 동기화 행 배치가 커도 2MB면 충분하다.
-// 중계 업로드는 스트리밍이라 bodyLimit 을 걸지 않는다 (본문을 메모리에 올리지 않는다).
-// presigned 경로를 쓰면 이 경로 자체가 없다.
 app.use("/api/*", async (c, next) => {
-    if (c.req.method === "PUT" && c.req.path.endsWith("/upload")) {
-        return next();
-    }
     // raw 동기화는 개별 메시지가 수 MB(이미지 포함)일 수 있다. 16MB까지 받는다.
     if (c.req.path.includes("/session-messages")) {
         return bodyLimit(16 * 1024 * 1024)(c, next);
@@ -84,13 +76,8 @@ app.route("/api/daemon", daemonBasic);
 app.route("/api/daemon/commands", daemonCommands);
 app.route("/api/daemon/heartbeat", daemonHeartbeat);
 app.route("/api/daemon/sync", daemonSync);
-app.route("/api/daemon/messages", daemonMessages);
 // raw 동기화 — 원본 행(session_message)을 그대로 주고받는다.
 app.route("/api/daemon/session-messages", daemonSessionMessages);
-app.route("/api/daemon/handoffs", daemonHandoffs);
-// presign 발급(/url) + 중계 업로드/다운로드(/upload, /download).
-// 같은 prefix 에 두 라우트를 나란히 둔다. 경로가 겹치지 않는다.
-app.route("/api/daemon/handoffs", daemonPresign);
 // 데몬 구독(WebSocket). 알림 버스 — 데이터가 아니라 신호만 중계한다.
 app.route("/api/daemon/ws", daemonWs);
 

@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync } from "no
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { DiscoveredServer } from "./server";
-import { syncMessages } from "./messages";
+import { uploadSession } from "./rawsync";
 import { pushPending } from "./permissions";
 import { syncSessions } from "./sessions";
 
@@ -53,9 +53,9 @@ export async function drainSpool(server: DiscoveredServer): Promise<{ drained: n
     }
     for (const sessionID of messaged) {
         try {
-            await syncMessages(server, sessionID);
+            await uploadSession(sessionID, false);
         } catch {
-            // 다음 주기가 잡는다
+            // 공유되지 않았거나 네트워크 실패. 다음 주기가 재시도한다.
         }
     }
     if (needPending) {
