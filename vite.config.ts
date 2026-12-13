@@ -9,6 +9,8 @@ import { cloudflare } from "@cloudflare/vite-plugin";
 // 빌드할 때만 Cloudflare 플러그인으로 Worker 번들을 만든다.
 const DEV_WORKER_URL = (process.env.DEV_WORKER_URL ?? "https://dev.localagents.link").replace(/\/$/, "");
 const LOCAL_UI_ORIGIN = "http://localhost:3004";
+// 빌드 대상 워커 설정. dev는 기본값, prod는 WRANGLER_CONFIG=./wrangler.jsonc로 넘긴다.
+const WRANGLER_CONFIG = process.env.WRANGLER_CONFIG ?? "./wrangler.dev.jsonc";
 
 function remoteApiProxy(): ProxyOptions {
     return {
@@ -45,7 +47,7 @@ export default defineConfig(({ command }) => ({
         tailwindcss(),
         // 빌드할 때만 Worker 번들을 만든다.
         ...(command === "build"
-            ? [cloudflare({ configPath: "./wrangler.dev.jsonc", viteEnvironment: { name: "worker" } })]
+            ? [cloudflare({ configPath: WRANGLER_CONFIG, viteEnvironment: { name: "worker" } })]
             : []),
     ],
     ...(command === "build" ? { environments: { worker: { build: { sourcemap: true } } } } : {}),

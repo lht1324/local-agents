@@ -14,12 +14,24 @@
             "bucket_name": "local-agents"
         }
     ],
-    // 알림 버스. 사용자당 방 하나가 WebSocket을 들고 있고, 저장은 하지 않는다.
+    // 세션 본문이 아닌 횡단 데이터(기기/구독/세션 목록/공유/링크/명령)만 담는다.
+    "d1_databases": [
+        {
+            "binding": "REGISTRY",
+            "database_name": "local-agents-registry",
+            "database_id": "33abb284-0253-4049-8273-1e6678896a29"
+        }
+    ],
+    // 알림 버스 + 세션별 SQLite.
     "durable_objects": {
         "bindings": [
             {
                 "name": "ROOMS",
                 "class_name": "NotificationRoom"
+            },
+            {
+                "name": "SESSION_ROOM",
+                "class_name": "SessionRoom"
             }
         ]
     },
@@ -27,6 +39,10 @@
         {
             "tag": "v1",
             "new_sqlite_classes": ["NotificationRoom"]
+        },
+        {
+            "tag": "v2",
+            "new_sqlite_classes": ["SessionRoom"]
         }
     ],
     // 버킷 이름은 var 하나로 결정한다 (dev/prod 는 이 값만 다르다).

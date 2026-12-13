@@ -8,6 +8,8 @@
         "build": "tsc -b && vite build && node scripts/prerender.mjs",
         "preview": "vite preview",
         "deploy": "npm run build && wrangler deploy",
+        "build:prod": "WRANGLER_CONFIG=./wrangler.jsonc npm run build",
+        "deploy:prod": "npm run build:prod && wrangler deploy",
         "typecheck": "tsc -b",
         "test:r2sign": "node scripts/test-r2sign.mjs",
         "db:generate": "drizzle-kit generate",
