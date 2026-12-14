@@ -12,9 +12,6 @@ import { getBaseResponse } from "../../utils/getBaseResponse";
 // 계정 프로필(email)만 Neon Auth 거울 테이블을 읽고, 나머지는 D1 레지스트리다.
 const basic = new Hono<{ Bindings: AppEnv; Variables: DeviceVariables }>();
 
-// IN (...) 파라미터 100개 제한. 90개씩 끊는다.
-const ID_CHUNK = 90;
-
 basic.get("/whoami", async (c) => {
     const userId = c.get("userId");
     const users = await getDb().execute<{ email: string | null }>(
@@ -59,37 +56,6 @@ basic.post("/device/revoke", async (c) => {
         deviceId,
     );
     return getBaseResponse({ success: true, status: 200, data: { deviceId } });
-});
-
-// 지금 이 기기가 미러링 중인 세션 집합. 목록의 live 표시가 이 값을 쓴다.
-basic.post("/sessions/current", async (c) => {
-    const userId = c.get("userId");
-    let body: { sessionIds?: unknown };
-    try {
-        body = (await c.req.json()) as { sessionIds?: unknown };
-    } catch {
-        return getBaseResponse({ success: false, status: 400, error: "invalid JSON body" });
-    }
-    const ids = Array.isArray(body.sessionIds)
-        ? body.sessionIds.filter((v): v is string => typeof v === "string" && v.length > 0)
-        : [];
-    if (ids.length === 0) {
-        return getBaseResponse({ success: true, status: 200, data: { marked: 0 } });
-    }
-    const now = Date.now();
-    for (let index = 0; index < ids.length; index += ID_CHUNK) {
-        const chunk = ids.slice(index, index + ID_CHUNK);
-        const placeholders = chunk.map(() => "?").join(",");
-        await d1Run(
-            `UPDATE sessions_meta SET last_body_sync_at = ?, updated_at = ?
-             WHERE user_id = ? AND id IN (${placeholders})`,
-            now,
-            now,
-            userId,
-            ...chunk,
-        );
-    }
-    return getBaseResponse({ success: true, status: 200, data: { marked: ids.length } });
 });
 
 export default basic;

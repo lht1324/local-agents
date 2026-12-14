@@ -11,14 +11,8 @@ export interface SessionRow {
     live: boolean;
 }
 
-export interface WaitingHandoff {
-    newTabs: number;
-    updatedTabs: number;
-}
-
 export interface SessionListResult {
     items: SessionRow[];
-    waiting: WaitingHandoff | null;
 }
 
 export interface SubagentRow {

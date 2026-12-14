@@ -22,16 +22,6 @@ function relativeTime(iso: string | null): string | null {
     return `${Math.floor(hours / 24)}d ago`;
 }
 
-function waitingMessage(waiting: { newTabs: number; updatedTabs: number }): string {
-    if (waiting.newTabs > 0 && waiting.updatedTabs === 0) {
-        return `${waiting.newTabs} new ${waiting.newTabs === 1 ? "session" : "sessions"} from your other PC.`;
-    }
-    if (waiting.newTabs === 0 && waiting.updatedTabs > 0) {
-        return `${waiting.updatedTabs} ${waiting.updatedTabs === 1 ? "session has" : "sessions have"} newer versions from your other PC.`;
-    }
-    return `Updates waiting from your other PC: ${waiting.newTabs} new, ${waiting.updatedTabs} newer versions.`;
-}
-
 export default function SessionsPage() {
     const { data, isLoading, error } = useQuery({
         queryKey: ["sessions"],
@@ -39,24 +29,10 @@ export default function SessionsPage() {
     });
 
     const items: SessionRow[] = data?.items ?? [];
-    const waiting = data?.waiting ?? null;
 
     return (
         <main className="mx-auto max-w-5xl px-6 py-10">
             <h1 className="font-mono text-xl font-bold">Sessions</h1>
-
-            {waiting && (
-                <div className="mt-4 rounded border border-line bg-panel p-4">
-                    <p className="text-sm">{waitingMessage(waiting)}</p>
-                    <div className="mt-3 inline-flex items-center gap-3 rounded border border-line bg-black px-3 py-1.5">
-                        <span className="font-mono text-xs">
-                            <span className="text-go">$ </span>
-                            <span className="text-fog">localagents pull</span>
-                        </span>
-                    </div>
-                    <p className="mt-2 font-mono text-xs text-dim">Run this on the PC you want the sessions on.</p>
-                </div>
-            )}
 
             {isLoading && <p className="mt-4 font-mono text-xs text-dim">loading…</p>}
             {error && <p className="mt-4 font-mono text-xs text-stop">{error.message}</p>}

@@ -43,8 +43,6 @@ sessions.get("/", async (c) => {
         success: true,
         status: 200,
         data: {
-            // legacy push/pull 대기 배지는 raw 자동 동기화로 대체됐다. 프런트 호환용 null.
-            waiting: null,
             items: rows.map((r) => ({
                 ...r,
                 lastSyncAt: r.lastSyncAt ? new Date(r.lastSyncAt).toISOString() : null,

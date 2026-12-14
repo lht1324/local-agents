@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { checkBillingGate } from "../../../lib/billing";
-import { d1All, d1Run } from "../../../lib/d1/client";
+import { d1Run } from "../../../lib/d1/client";
 import type { AppEnv } from "../../../lib/env";
 import type { DeviceVariables } from "../../middleware/device";
 import { getBaseResponse } from "../../utils/getBaseResponse";
@@ -56,22 +56,6 @@ function stamp(value: unknown): number | null {
 }
 
 const daemonSync = new Hono<{ Bindings: AppEnv; Variables: DeviceVariables }>();
-
-// 조건부 backfill용. 이 기기가 올린 탭 id 목록.
-daemonSync.get("/", async (c) => {
-    const userId = c.get("userId");
-    const deviceId = c.get("deviceId");
-    const gate = await checkBillingGate(userId);
-    if (!gate.allowed) {
-        return getBaseResponse({ success: false, status: 403, error: "trial_ended" });
-    }
-    const tabs = await d1All<{ id: string }>(
-        `SELECT id FROM sessions_meta WHERE device_id = ? AND user_id = ?`,
-        deviceId,
-        userId,
-    );
-    return getBaseResponse({ success: true, status: 200, data: { tabIds: tabs.map((t) => t.id) } });
-});
 
 // 세션 헤더·승인 거울·카탈로그 upsert
 daemonSync.post("/", async (c) => {
