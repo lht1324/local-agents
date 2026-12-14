@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, hostname, platform, release, userInfo } from "node:os";
 import { join } from "node:path";
 
@@ -122,9 +122,16 @@ export function baseUrl(): string {
     //   npm/npx 설치본          → prod
     //   서비스 설치본 (사용자 PC) → prod
     //   저장소에서 직접 실행       → dev
-    // 주의: 서비스 설치본은 node_modules 아래가 아니라 ~/.local/share/localagents/app 다.
+    // 주의 1: 서비스 설치본은 node_modules 아래가 아니라 ~/.local/share/localagents/app 다.
     // node_modules 여부만 보면 dev 로 떨어져 prod 사용자의 데이터가 dev 로 간다.
-    const entry = (process.argv[1] ?? "").replace(/\\/g, "/");
+    // 주의 2: 전역 npm 설치는 bin/localagents 심볼릭 링크로 실행된다.
+    // 링크 경로에는 node_modules가 없으므로 realpath로 실제 dist 경로를 푼 뒤 판정한다.
+    let entry = (process.argv[1] ?? "").replace(/\\/g, "/");
+    try {
+        entry = realpathSync(entry).replace(/\\/g, "/");
+    } catch {
+        // 실행 경로를 풀 수 없으면(예: node -e) 원래 경로로 판정한다.
+    }
     if (entry.includes("node_modules")) {
         return "https://localagents.link";
     }
