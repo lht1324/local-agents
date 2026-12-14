@@ -709,7 +709,7 @@ async function onFork(sessionID: string | undefined): Promise<void> {
 async function onSync(): Promise<void> {
     const server = await ensureServer();
     const result = await pushPending(server);
-    console.log(`pushed: ${result.open} open`);
+    console.log(`approvals: ${result.open} open`);
 }
 
 async function onSyncModels(): Promise<void> {
