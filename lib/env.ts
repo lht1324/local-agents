@@ -21,6 +21,8 @@ export interface AppEnv {
     REGISTRY: D1Database;
     /** 세션별 SQLite DO. 세션 본문/상태/버전을 들고 있다. */
     SESSION_ROOM: DurableObjectNamespace;
+    /** 세션 본문 암호화 마스터 키(64 hex). Worker secret으로만 둔다. */
+    SESSION_DATA_KEY: string;
 }
 
 let bound: AppEnv | null = null;

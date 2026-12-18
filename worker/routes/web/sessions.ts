@@ -155,7 +155,7 @@ sessions.get("/:id", async (c) => {
         activeTargets.find((t) => t.deviceId === meta.deviceId)?.deviceId ?? activeTargets[0]?.deviceId ?? null;
 
     // 원천은 SessionRoom DO의 raw(session_message / session_part). 최신 화면 행 200개까지.
-    const thread = await readSessionThread(c.env, id);
+    const thread = await readSessionThread(c.env, userId, id);
 
     const catalog = await d1First<{ payload: string }>(
         `SELECT payload FROM model_catalog WHERE device_id = ?`,

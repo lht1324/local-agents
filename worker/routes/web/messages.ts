@@ -36,7 +36,7 @@ messages.get("/", async (c) => {
     const unchanged = previousVersion !== null && previousVersion === version;
     const thread = unchanged
         ? { messages: [], truncated: false }
-        : await readSessionThread(c.env, tabId);
+        : await readSessionThread(c.env, userId, tabId);
 
     const lastCmd = await d1First<{
         type: string;

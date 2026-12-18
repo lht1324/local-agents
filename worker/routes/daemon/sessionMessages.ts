@@ -5,6 +5,7 @@ import type { AppEnv } from "../../../lib/env";
 import type { DeviceVariables } from "../../middleware/device";
 import { notifyInBackground } from "../../notify";
 import { getBaseResponse } from "../../utils/getBaseResponse";
+import { decryptSessionText, encryptSessionText, messageContext, partContext, stateContext } from "../../utils/sessionCrypto";
 
 // raw 동기화 — 로컬 SQLite(session_message / part)를 그대로 올리고 내린다.
 // 세션 본문은 SessionRoom DO가, 횡단 데이터(공유/링크/커서/목록)는 D1이 들고 있다.
@@ -255,7 +256,54 @@ daemonLog.post("/", async (c) => {
               }
             : null;
 
-    if (messageRows.length > 0 || partRows.length > 0 || stateRow) {
+    // DO에는 암호문만 저장한다. D1 레지스트리(title, 커서)는 원문 메타데이터만 쓴다.
+    const storedMessages = await Promise.all(
+        messageRows.map(async (row) => ({
+            ...row,
+            data: await encryptSessionText(userId, messageContext(sessionId, row.id, row.type), row.data),
+        })),
+    );
+    const storedParts = await Promise.all(
+        partRows.map(async (row) => ({
+            ...row,
+            data: await encryptSessionText(
+                userId,
+                partContext(sessionId, row.messageId, row.ordinal, row.type),
+                row.data,
+            ),
+        })),
+    );
+    const storedState = stateRow
+        ? {
+              ...stateRow,
+              title:
+                  stateRow.title === null
+                      ? null
+                      : await encryptSessionText(userId, stateContext(sessionId, "title"), stateRow.title),
+              directory:
+                  stateRow.directory === null
+                      ? null
+                      : await encryptSessionText(
+                            userId,
+                            stateContext(sessionId, "directory"),
+                            stateRow.directory,
+                        ),
+              agent:
+                  stateRow.agent === null
+                      ? null
+                      : await encryptSessionText(userId, stateContext(sessionId, "agent"), stateRow.agent),
+              model:
+                  stateRow.model === null
+                      ? null
+                      : await encryptSessionText(userId, stateContext(sessionId, "model"), stateRow.model),
+              revert:
+                  stateRow.revert === null
+                      ? null
+                      : await encryptSessionText(userId, stateContext(sessionId, "revert"), stateRow.revert),
+          }
+        : null;
+
+    if (storedMessages.length > 0 || storedParts.length > 0 || storedState) {
         const appended = await callSession<{ messages: number; parts: number }>(
             c.env,
             sessionId,
@@ -263,7 +311,7 @@ daemonLog.post("/", async (c) => {
             {
                 method: "POST",
                 headers: { "content-type": "application/json" },
-                body: JSON.stringify({ messages: messageRows, parts: partRows, state: stateRow }),
+                body: JSON.stringify({ messages: storedMessages, parts: storedParts, state: storedState }),
             },
         );
         if (!appended) {
@@ -359,13 +407,48 @@ daemonLog.get("/", async (c) => {
         return getBaseResponse({ success: false, status: 500, error: "session store failed" });
     }
 
+    const messages = await Promise.all(
+        data.messages.map(async (row) => ({
+            ...row,
+            data: await decryptSessionText(userId, messageContext(sessionId, row.id, row.type), row.data),
+        })),
+    );
+    const parts = await Promise.all(
+        data.parts.map(async (row) => ({
+            ...row,
+            data: await decryptSessionText(
+                userId,
+                partContext(sessionId, row.messageId, row.ordinal, row.type),
+                row.data,
+            ),
+        })),
+    );
     const state = data.state
         ? {
-              title: data.state.title,
-              directory: data.state.directory,
-              agent: data.state.agent,
-              model: data.state.model,
-              revert: data.state.revert,
+              title:
+                  data.state.title === null
+                      ? null
+                      : await decryptSessionText(userId, stateContext(sessionId, "title"), data.state.title),
+              directory:
+                  data.state.directory === null
+                      ? null
+                      : await decryptSessionText(
+                            userId,
+                            stateContext(sessionId, "directory"),
+                            data.state.directory,
+                        ),
+              agent:
+                  data.state.agent === null
+                      ? null
+                      : await decryptSessionText(userId, stateContext(sessionId, "agent"), data.state.agent),
+              model:
+                  data.state.model === null
+                      ? null
+                      : await decryptSessionText(userId, stateContext(sessionId, "model"), data.state.model),
+              revert:
+                  data.state.revert === null
+                      ? null
+                      : await decryptSessionText(userId, stateContext(sessionId, "revert"), data.state.revert),
               parentId: data.state.parentId,
               provider: data.state.provider,
               deletedAt: null,
@@ -373,7 +456,7 @@ daemonLog.get("/", async (c) => {
           }
         : null;
 
-    const last = data.messages[data.messages.length - 1];
+    const last = messages[messages.length - 1];
     if (last) {
         await d1Run(
             `INSERT INTO device_cursor
@@ -396,8 +479,8 @@ daemonLog.get("/", async (c) => {
         success: true,
         status: 200,
         data: {
-            messages: data.messages,
-            parts: data.parts,
+            messages,
+            parts,
             state,
             hasMore: data.hasMore,
             total: isFull ? data.total : null,

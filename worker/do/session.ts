@@ -58,44 +58,6 @@ function json(value: unknown, status = 200): Response {
     });
 }
 
-// 웹 화면이 쓰는 필드만 남긴다. 원본 data를 그대로 내리면 한 번에 수 MB가 된다.
-// user는 displayText, assistant는 content, compaction은 summary만.
-function compactMessageData(type: string, raw: string): string {
-    let parsed: unknown;
-    try {
-        parsed = JSON.parse(raw);
-    } catch {
-        return "{}";
-    }
-    if (!parsed || typeof parsed !== "object") {
-        return "{}";
-    }
-    const record = parsed as Record<string, unknown>;
-    if (type === "user") {
-        const metadata =
-            record.metadata && typeof record.metadata === "object"
-                ? (record.metadata as Record<string, unknown>)
-                : {};
-        return JSON.stringify({ metadata: { displayText: metadata.displayText ?? null } });
-    }
-    if (type === "assistant") {
-        return JSON.stringify({ content: Array.isArray(record.content) ? record.content : [] });
-    }
-    if (type === "compaction") {
-        return JSON.stringify({ summary: record.summary ?? null });
-    }
-    return "{}";
-}
-
-function hasInlineContent(raw: string): boolean {
-    try {
-        const parsed = JSON.parse(raw) as { content?: unknown };
-        return Array.isArray(parsed?.content) && parsed.content.length > 0;
-    } catch {
-        return false;
-    }
-}
-
 export class SessionRoom implements DurableObject {
     private readonly ctx: DurableObjectState;
 
@@ -420,12 +382,12 @@ export class SessionRoom implements DurableObject {
         });
     }
 
-    // 웹 스레드용. 최신 원본 행을 화면 필드만 남겨 내리고,
-    // inline content가 빈 assistant 행의 파트(text/tool)를 붙인다.
+    // 웹 스레드용. 최신 원본 행을 가공하지 않고 그대로 내린다.
+    // data는 Worker에서 암호화된 상태이므로 DO는 파싱하지 않는다.
     private thread(url: URL): Response {
         const limit = Math.min(500, Math.max(1, Number(url.searchParams.get("limit") ?? 400)));
         const sql = this.ctx.storage.sql;
-        const rows = sql
+        const messages = sql
             .exec(
                 `SELECT id, type, time_created AS timeCreated, data
                  FROM session_message
@@ -434,30 +396,22 @@ export class SessionRoom implements DurableObject {
                 limit,
             )
             .toArray() as unknown as { id: string; type: string; timeCreated: number; data: string }[];
-        const messages = rows.map((row) => ({
-            id: row.id,
-            type: row.type,
-            timeCreated: row.timeCreated,
-            data: compactMessageData(row.type, row.data),
-        }));
-        const needsParts = messages
-            .filter((message) => message.type === "assistant" && !hasInlineContent(message.data))
-            .map((message) => message.id);
+        const assistantIds = messages.filter((message) => message.type === "assistant").map((message) => message.id);
 
-        const parts: { messageId: string; data: string }[] = [];
+        const parts: { messageId: string; ordinal: number; type: string; data: string }[] = [];
         // IN (...) bound parameter 100개 제한. 90개씩 끊는다.
-        for (let index = 0; index < needsParts.length; index += 90) {
-            const chunk = needsParts.slice(index, index + 90);
+        for (let index = 0; index < assistantIds.length; index += 90) {
+            const chunk = assistantIds.slice(index, index + 90);
             const placeholders = chunk.map(() => "?").join(",");
             const fetched = sql
                 .exec(
-                    `SELECT message_id AS messageId, data
+                    `SELECT message_id AS messageId, ordinal, type, data
                      FROM session_part
                      WHERE message_id IN (${placeholders}) AND type IN ('text', 'tool')
                      ORDER BY message_id, ordinal`,
                     ...chunk,
                 )
-                .toArray() as unknown as { messageId: string; data: string }[];
+                .toArray() as unknown as { messageId: string; ordinal: number; type: string; data: string }[];
             parts.push(...fetched);
         }
         return json({ messages, parts });
