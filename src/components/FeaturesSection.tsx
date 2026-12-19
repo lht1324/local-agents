@@ -1,7 +1,7 @@
 const PC_POINTS = [
-    "Full context travels, nothing to re-explain",
-    "Lands as a real session, ready to continue",
-    "Push back when you return",
+    "Share once — full history and context travel",
+    "Both PCs stay in sync automatically",
+    "Continue on whichever PC you are at",
 ] as const;
 
 const WEB_POINTS = [

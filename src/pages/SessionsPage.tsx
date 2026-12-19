@@ -33,6 +33,7 @@ export default function SessionsPage() {
     return (
         <main className="mx-auto max-w-5xl px-6 py-10">
             <h1 className="font-mono text-xl font-bold">Sessions</h1>
+            <p className="mt-2 text-sm text-dim">Sessions from your connected PCs. Share one to sync its full history.</p>
 
             {isLoading && <p className="mt-4 font-mono text-xs text-dim">loading…</p>}
             {error && <p className="mt-4 font-mono text-xs text-stop">{error.message}</p>}
@@ -54,16 +55,28 @@ export default function SessionsPage() {
                                     <p className="mt-1 flex flex-wrap items-center gap-2 font-mono text-xs">
                                         {row.live ? (
                                             <span className="text-go">● live</span>
-                                        ) : row.lastBodySyncAt ? (
-                                            <span className="text-dim">frozen</span>
+                                        ) : row.shared ? (
+                                            <span className="text-dim">shared</span>
                                         ) : (
-                                            <span className="text-warn">not synced</span>
+                                            <span className="text-warn">not shared</span>
                                         )}
                                         <span className={row.status === "active" ? "text-go" : "text-dim"}>
                                             {row.status}
                                         </span>
-                                        <span className="text-dim">{synced ? `synced ${synced}` : "no messages"}</span>
+                                        {row.hostLabel ? <span className="text-dim">{row.hostLabel}</span> : null}
+                                        {row.linkedDeviceCount > 0 ? (
+                                            <span className="text-dim">
+                                                {row.linkedDeviceCount} {row.linkedDeviceCount === 1 ? "PC" : "PCs"} linked
+                                            </span>
+                                        ) : null}
+                                        <span className="text-dim">{synced ? `synced ${synced}` : "no messages yet"}</span>
                                     </p>
+                                    {!row.shared ? (
+                                        <p className="mt-2 break-all font-mono text-xs text-dim">
+                                            Run <span className="text-fog">localagents share {row.id}</span> on the PC that
+                                            has this session.
+                                        </p>
+                                    ) : null}
                                 </Link>
                             </li>
                         );

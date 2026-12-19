@@ -548,9 +548,145 @@ export default function SessionDetailPage() {
     }
     const info = detail.data!.info;
 
+    const renderSidebar = () => (
+        <>
+                {!readOnly && (detail.data?.subagents.length ?? 0) > 0 && (
+                    <details open>
+                        <summary className="cursor-pointer font-mono text-sm font-bold text-dim">
+                            Subagents ({detail.data?.subagents.length})
+                        </summary>
+                        <ul className="mt-2 space-y-1">
+                            {detail.data?.subagents.map((agent) => (
+                                <li key={agent.id}>
+                                    <Link
+                                        to={`/sessions/${encodeURIComponent(id)}/${encodeURIComponent(agent.id)}`}
+                                        className="flex items-baseline justify-between gap-2 rounded border border-line bg-panel px-2 py-1 hover:border-fog"
+                                    >
+                                        <span className="truncate text-xs text-fog">{agent.title}</span>
+                                        <span className="shrink-0 font-mono text-xs text-dim">
+                                            {agent.synced ? "read →" : "not synced"}
+                                        </span>
+                                    </Link>
+                                </li>
+                            ))}
+                        </ul>
+                    </details>
+                )}
+                {!readOnly && (
+                    <details open>
+                        <summary className="cursor-pointer font-mono text-sm font-bold text-dim">
+                            Pending approvals{(detail.data?.approvals.length ?? 0) > 0 ? ` (${detail.data?.approvals.length})` : ""}
+                        </summary>
+                        {(detail.data?.approvals.length ?? 0) === 0 ? (
+                            <p className="mt-2 text-sm text-dim">No pending requests.</p>
+                        ) : (
+                            <ul className="mt-2 space-y-2">
+                                {detail.data?.approvals.map((row) => (
+                                    <li key={row.id} className="rounded border border-line bg-panel p-2">
+                                        <p className="font-mono text-xs text-warn">{row.action}</p>
+                                        <p className="mt-1 break-all font-mono text-[11px] text-dim">{row.resources}</p>
+                                        {row.message && <p className="mt-1 text-xs text-dim">{row.message.slice(0, 200)}</p>}
+                                        <div className="mt-2 flex gap-2">
+                                            <button
+                                                type="button"
+                                                onClick={() => void onClickDecide(row, "once")}
+                                                disabled={busy}
+                                                className="rounded bg-go px-2 py-0.5 font-mono text-xs font-bold text-ink disabled:opacity-50"
+                                            >
+                                                Allow
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => void onClickDecide(row, "reject")}
+                                                disabled={busy}
+                                                className="rounded border border-line px-2 py-0.5 font-mono text-xs text-fog disabled:opacity-50"
+                                            >
+                                                Deny
+                                            </button>
+                                        </div>
+                                    </li>
+                                ))}
+                            </ul>
+                        )}
+                    </details>
+                )}
+
+                <details open>
+                    <summary className="cursor-pointer font-mono text-sm font-bold text-dim">Session stats</summary>
+                    {stats && (
+                        <SessionStatsView
+                            stats={stats}
+                            modelName={modelInfo.name}
+                            provider={modelInfo.provider}
+                            contextLimit={modelInfo.contextLimit}
+                            total={totalTokens}
+                            usagePct={usagePct}
+                        />
+                    )}
+                </details>
+
+                {!readOnly && (
+                    <details open={!info.shared}>
+                        <summary className="cursor-pointer font-mono text-sm font-bold text-dim">
+                            Continue on another PC
+                        </summary>
+                        <div className="mt-2 space-y-2">
+                            {info.shared ? (
+                                <>
+                                    <p className="text-xs text-dim">This session is shared. On another PC, run:</p>
+                                    <div className="rounded border border-line bg-black px-3 py-1.5">
+                                        <span className="font-mono text-xs">
+                                            <span className="text-go">$ </span>
+                                            <span className="text-fog">localagents link</span>
+                                        </span>
+                                    </div>
+                                    <p className="font-mono text-xs text-dim">
+                                        Pick this session and a project folder. Both PCs stay in sync.
+                                    </p>
+                                </>
+                            ) : (
+                                <>
+                                    <p className="text-xs text-dim">
+                                        Messages are not shared yet. On the PC that has this session, run:
+                                    </p>
+                                    <div className="break-all rounded border border-line bg-black px-3 py-1.5">
+                                        <span className="font-mono text-xs">
+                                            <span className="text-go">$ </span>
+                                            <span className="text-fog">localagents share {info.id}</span>
+                                        </span>
+                                    </div>
+                                    <p className="font-mono text-xs text-dim">
+                                        Then run localagents link on another PC.
+                                    </p>
+                                </>
+                            )}
+                            {info.linkedDevices.length > 0 && (
+                                <div className="pt-1">
+                                    <p className="font-mono text-xs text-dim">Linked PCs</p>
+                                    <ul className="mt-1 space-y-1">
+                                        {info.linkedDevices.map((device) => (
+                                            <li
+                                                key={device.deviceId}
+                                                className="flex items-center justify-between gap-2 rounded border border-line bg-panel px-2 py-1 font-mono text-xs"
+                                            >
+                                                <span className="truncate text-fog">{device.label}</span>
+                                                <span className="shrink-0 text-dim">
+                                                    {device.lastSeenAt ? "seen" : "never"}
+                                                </span>
+                                            </li>
+                                        ))}
+                                    </ul>
+                                </div>
+                            )}
+                        </div>
+                    </details>
+                )}
+        </>
+    );
+
     return (
-        <main className="mx-auto flex h-[calc(100dvh-3.5rem)] w-full max-w-6xl gap-4 px-4 py-4">
-            <section className="flex min-w-0 flex-1 flex-col">
+        <main className="mx-auto flex min-h-[calc(100dvh-3.5rem)] w-full max-w-6xl flex-col gap-4 px-4 py-4 lg:h-[calc(100dvh-3.5rem)] lg:flex-row">
+            <section className="flex min-h-[60dvh] min-w-0 flex-1 flex-col lg:min-h-0">
                 <div className="flex items-baseline justify-between">
                     <div className="flex min-w-0 items-baseline gap-2">
                         {readOnly && (
@@ -562,6 +698,11 @@ export default function SessionDetailPage() {
                     </div>
                     <span className="ml-3 shrink-0 font-mono text-xs text-dim">{info.status}</span>
                 </div>
+                <p className="mt-1 font-mono text-xs text-dim">
+                    {info.hostLabel ? `Host: ${info.hostLabel}` : "Host PC unknown"}
+                    {info.shared ? " · shared" : " · not shared"}
+                    {info.linkedDevices.length > 0 ? ` · ${info.linkedDevices.length} linked` : ""}
+                </p>
                 {readOnly && (
                     <p className="mt-1 font-mono text-[11px] text-warn">
                         Subagent session · read only. Open the parent to send instructions.
@@ -690,7 +831,7 @@ export default function SessionDetailPage() {
                             <div className="mt-1 flex flex-wrap items-center gap-2">
                                 {catalog.models.length === 0 && catalog.agents.length === 0 ? (
                                     <p className="font-mono text-xs text-dim">
-                                        No catalog yet. Run `localagents sync-models` on the PC.
+                                        No catalog yet. It appears when the PC syncs.
                                     </p>
                                 ) : (
                                     <>
@@ -764,103 +905,9 @@ export default function SessionDetailPage() {
             </section>
 
             <aside className="scroll-slim hidden w-72 shrink-0 space-y-3 overflow-y-auto lg:block">
-                {!readOnly && (detail.data?.subagents.length ?? 0) > 0 && (
-                    <details open>
-                        <summary className="cursor-pointer font-mono text-sm font-bold text-dim">
-                            Subagents ({detail.data?.subagents.length})
-                        </summary>
-                        <ul className="mt-2 space-y-1">
-                            {detail.data?.subagents.map((agent) => (
-                                <li key={agent.id}>
-                                    <Link
-                                        to={`/sessions/${encodeURIComponent(id)}/${encodeURIComponent(agent.id)}`}
-                                        className="flex items-baseline justify-between gap-2 rounded border border-line bg-panel px-2 py-1 hover:border-fog"
-                                    >
-                                        <span className="truncate text-xs text-fog">{agent.title}</span>
-                                        <span className="shrink-0 font-mono text-xs text-dim">
-                                            {agent.synced ? "read →" : "not synced"}
-                                        </span>
-                                    </Link>
-                                </li>
-                            ))}
-                        </ul>
-                    </details>
-                )}
-                {!readOnly && (
-                    <details open>
-                        <summary className="cursor-pointer font-mono text-sm font-bold text-dim">
-                            Pending approvals{(detail.data?.approvals.length ?? 0) > 0 ? ` (${detail.data?.approvals.length})` : ""}
-                        </summary>
-                        {(detail.data?.approvals.length ?? 0) === 0 ? (
-                            <p className="mt-2 text-sm text-dim">No pending requests.</p>
-                        ) : (
-                            <ul className="mt-2 space-y-2">
-                                {detail.data?.approvals.map((row) => (
-                                    <li key={row.id} className="rounded border border-line bg-panel p-2">
-                                        <p className="font-mono text-xs text-warn">{row.action}</p>
-                                        <p className="mt-1 break-all font-mono text-[11px] text-dim">{row.resources}</p>
-                                        {row.message && <p className="mt-1 text-xs text-dim">{row.message.slice(0, 200)}</p>}
-                                        <div className="mt-2 flex gap-2">
-                                            <button
-                                                type="button"
-                                                onClick={() => void onClickDecide(row, "once")}
-                                                disabled={busy}
-                                                className="rounded bg-go px-2 py-0.5 font-mono text-xs font-bold text-ink disabled:opacity-50"
-                                            >
-                                                Allow
-                                            </button>
-                                            <button
-                                                type="button"
-                                                onClick={() => void onClickDecide(row, "reject")}
-                                                disabled={busy}
-                                                className="rounded border border-line px-2 py-0.5 font-mono text-xs text-fog disabled:opacity-50"
-                                            >
-                                                Deny
-                                            </button>
-                                        </div>
-                                    </li>
-                                ))}
-                            </ul>
-                        )}
-                    </details>
-                )}
-
-                <details open>
-                    <summary className="cursor-pointer font-mono text-sm font-bold text-dim">Session stats</summary>
-                    {stats && (
-                        <SessionStatsView
-                            stats={stats}
-                            modelName={modelInfo.name}
-                            provider={modelInfo.provider}
-                            contextLimit={modelInfo.contextLimit}
-                            total={totalTokens}
-                            usagePct={usagePct}
-                        />
-                    )}
-                </details>
-
-                {!readOnly && (
-                    <details>
-                        <summary className="cursor-pointer font-mono text-sm font-bold text-dim">
-                            Move to another PC
-                        </summary>
-                        <div className="mt-2 space-y-2">
-                            <p className="text-xs text-dim">
-                                This session was mirrored from a PC. To continue it elsewhere:
-                            </p>
-                            <div className="rounded border border-line bg-black px-3 py-1.5">
-                                <span className="font-mono text-xs">
-                                    <span className="text-go">$ </span>
-                                    <span className="text-fog">localagents push</span>
-                                </span>
-                            </div>
-                            <p className="font-mono text-xs text-dim">
-                                Run on the PC that has this session. Then `localagents pull` on the other PC.
-                            </p>
-                        </div>
-                    </details>
-                )}
+                {renderSidebar()}
             </aside>
+            <div className="w-full shrink-0 space-y-3 lg:hidden">{renderSidebar()}</div>
         </main>
     );
 }

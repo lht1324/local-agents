@@ -73,7 +73,7 @@ export default function DeviceAuthorizePage() {
             <p className="font-mono text-sm text-go">$ localagents login</p>
             <h1 className="mt-4 text-2xl font-bold tracking-tight">Connect this device?</h1>
             <p className="mt-2 max-w-[60ch] text-sm text-dim">
-                The device below will sync its OpenCode tabs with your account.
+                The PC below will sync its OpenCode sessions with your account.
             </p>
 
             {info && (

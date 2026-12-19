@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { checkBillingGate } from "../../../lib/billing";
 import { d1First } from "../../../lib/d1/client";
 import type { AppEnv } from "../../../lib/env";
 import type { AuthVariables } from "../../middleware/auth";
@@ -11,6 +12,10 @@ const messages = new Hono<{ Bindings: AppEnv; Variables: AuthVariables }>();
 
 messages.get("/", async (c) => {
     const userId = c.get("userId");
+    const gate = await checkBillingGate(userId);
+    if (!gate.allowed) {
+        return getBaseResponse({ success: false, status: 403, error: "trial_ended" });
+    }
     const tabId = c.req.query("tabId");
     if (!tabId) {
         return getBaseResponse({ success: false, status: 400, error: "tabId is required" });

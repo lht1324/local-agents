@@ -36,8 +36,8 @@ const PLANS: Plan[] = [
 ];
 
 const FEATURES = [
-    "$ cross-PC push / pull",
-    "$ every open session · all your devices",
+    "$ share sessions across PCs",
+    "$ full session history, every device",
     "$ approve & steer from anywhere",
 ];
 

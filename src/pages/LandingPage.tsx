@@ -7,39 +7,40 @@ import { setPageMeta } from "@/lib/meta";
 const SETUP_STEPS = [
     {
         code: "$ npx localagents@latest login",
-        title: "Connect this PC",
-        body: "Approve once in the browser. Syncing keeps running in the background.",
+        title: "Connect your PCs",
+        body: "Run once on each PC. Approve in the browser; syncing keeps running in the background.",
     },
     {
-        code: "$ localagents push",
-        title: "Push the session you need",
-        body: "Pick the sessions. History and context travel with them.",
+        code: "$ localagents share",
+        title: "Share a session",
+        body: "Run on the PC that has the session. Full history and context upload once.",
     },
     {
-        code: "$ localagents pull",
-        title: "Pick it up on the other PC",
-        body: "It lands as a real session, ready to continue.",
+        code: "$ localagents link",
+        title: "Link it on another PC",
+        body: "Pick the session and a project folder. Both PCs stay in sync from then on.",
     },
 ] as const;
 
 const PHONE_STEPS = [
     {
         code: "https://localagents.link/sessions",
-        title: "Check in from your phone",
-        body: "Watch the thread, send instructions, answer Allow / Deny.",
+        title: "Check in from the web",
+        body: "Watch the thread, send instructions, and approve tool requests from your phone.",
     },
 ] as const;
 
 const TRANSCRIPT = [
-    { text: "$ localagents push", tone: "prompt" },
+    { text: "$ localagents share", tone: "prompt" },
     { text: "  TailoredAd (AI +420 · User +69)  [####################] 100%", tone: "out" },
-    { text: "  Done: 1 session pushed.", tone: "out" },
+    { text: "  shared: TailoredAd", tone: "out" },
     { text: "", tone: "out" },
-    { text: "$ localagents pull", tone: "prompt" },
-    { text: "  Updated local session TailoredAd.", tone: "out" },
-    { text: "  Done: 420 messages, 69 parts applied.", tone: "out" },
+    { text: "$ localagents link", tone: "prompt" },
+    { text: "  Pick a session: TailoredAd", tone: "out" },
+    { text: "  Pick a folder: ~/projects/tailored-ad", tone: "out" },
+    { text: "  linked: TailoredAd → ~/projects/tailored-ad", tone: "out" },
     { text: "", tone: "out" },
-    { text: "# optional, from your phone:", tone: "dim" },
+    { text: "# optional, from the web:", tone: "dim" },
     { text: "#   bash  npm run build        [Allow]  [Deny]", tone: "dim" },
 ] as const;
 
@@ -90,13 +91,13 @@ export default function LandingPage() {
             <section className="mx-auto w-full max-w-6xl px-4 py-16 md:py-20">
                 <div className="grid items-center gap-10 md:grid-cols-2">
                     <div>
-                        <p className="font-mono text-sm text-go">$ localagents --help</p>
+                        <p className="font-mono text-sm text-go">$ localagents share</p>
                         <h1 className="mt-4 text-4xl font-bold tracking-tight md:text-5xl">
-                            Start a session on one PC. Continue it on every PC.
+                            Share an OpenCode session between your PCs.
                         </h1>
                         <p className="mt-4 max-w-[65ch] text-dim">
-                            Your sessions follow you from desktop to laptop. No SSH, no re-explaining what you were doing.
-                            Check in from your phone when you want.
+                            Full history and context travel with the session. Link it once and both PCs stay in sync.
+                            Check in from the web when you are away.
                         </p>
                         <div className="mt-6 flex gap-3">
                             <Link to="/auth/sign-in" className="rounded bg-go px-4 py-2 font-mono text-sm font-bold text-ink">
@@ -106,6 +107,9 @@ export default function LandingPage() {
                                 See how it works
                             </a>
                         </div>
+                        <p className="mt-4 font-mono text-xs text-dim">
+                            <span className="text-go">$ </span>npx localagents@latest login
+                        </p>
                         <div className="mt-10 flex items-center gap-3" aria-label="Supported agents">
                             <p className="text-sm text-dim">Works with</p>
                             <span className="flex h-7 w-7 items-center justify-center rounded border border-line bg-black">
@@ -177,7 +181,7 @@ export default function LandingPage() {
             <section className="border-t border-line" aria-label="Footer">
                 <div className="mx-auto flex w-full max-w-6xl flex-col gap-3 px-4 py-5 md:flex-row md:items-center md:justify-between">
                     <p className="font-mono text-xs text-dim">
-                        $ sync: periodic + manual · $ approve: allow | deny · $ status: online | stale | offline
+                        $ share · link · sync · approve
                     </p>
                     <nav className="flex gap-4">
                         <Link to="/legal/terms" className="font-mono text-xs text-dim transition-colors hover:text-fog">

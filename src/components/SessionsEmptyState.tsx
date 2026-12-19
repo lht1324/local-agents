@@ -20,7 +20,12 @@ const METHODS: Record<
             {
                 command: null,
                 title: "Keep working as usual",
-                body: "Open sessions in OpenCode like you always do. Synced sessions appear here automatically.",
+                body: "Open sessions in OpenCode like you always do. Sessions appear here automatically; share one to sync its full history.",
+            },
+            {
+                command: "localagents share",
+                title: "Use it on another PC",
+                body: "Run share on the PC that has the session, then run link on the other PC and pick a project folder.",
             },
         ],
     },
@@ -41,13 +46,18 @@ const METHODS: Record<
             {
                 command: null,
                 title: "Keep working as usual",
-                body: "Open sessions in OpenCode like you always do. Synced sessions appear here automatically.",
+                body: "Open sessions in OpenCode like you always do. Sessions appear here automatically; share one to sync its full history.",
+            },
+            {
+                command: "localagents share",
+                title: "Use it on another PC",
+                body: "Run share on the PC that has the session, then run link on the other PC and pick a project folder.",
             },
         ],
     },
 };
 
-const SECOND_PC_HINT = "Working on a second PC? Push a session there, then pull it here.";
+const SECOND_PC_HINT = "Share and link once; after that both PCs stay in sync.";
 const REQUIREMENTS = "Requires Node 22.13 or newer.";
 const REMOVAL = "To stop background sync: npx localagents@latest uninstall";
 

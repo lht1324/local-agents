@@ -17,6 +17,9 @@ interface SessionListRow {
     lastSyncAt: number | null;
     lastBodySyncAt: number | null;
     updatedAt: number;
+    hostLabel: string | null;
+    shared: number;
+    linkedDeviceCount: number;
 }
 
 // 목록: 내 세션 (소유는 user_id). 헤더·통계는 D1 레지스트리.
@@ -27,11 +30,17 @@ sessions.get("/", async (c) => {
         return getBaseResponse({ success: false, status: 403, error: "trial_ended" });
     }
     const rows = await d1All<SessionListRow>(
-        `SELECT id, title, status, last_sync_at AS lastSyncAt, last_body_sync_at AS lastBodySyncAt,
-                updated_at AS updatedAt
-         FROM sessions_meta
-         WHERE user_id = ? AND parent_id IS NULL
-         ORDER BY last_body_sync_at DESC NULLS LAST, session_created_at DESC`,
+        `SELECT m.id, m.title, m.status, m.last_sync_at AS lastSyncAt,
+                m.last_body_sync_at AS lastBodySyncAt, m.updated_at AS updatedAt,
+                d.label AS hostLabel,
+                CASE WHEN s.session_id IS NULL THEN 0 ELSE 1 END AS shared,
+                (SELECT COUNT(*) FROM session_link l
+                 WHERE l.session_id = m.id AND l.user_id = m.user_id) AS linkedDeviceCount
+         FROM sessions_meta m
+         LEFT JOIN devices d ON d.id = m.device_id
+         LEFT JOIN session_share s ON s.session_id = m.id AND s.user_id = m.user_id
+         WHERE m.user_id = ? AND m.parent_id IS NULL
+         ORDER BY m.last_body_sync_at DESC NULLS LAST, m.session_created_at DESC`,
         userId,
     );
 
@@ -45,6 +54,8 @@ sessions.get("/", async (c) => {
         data: {
             items: rows.map((r) => ({
                 ...r,
+                shared: r.shared === 1,
+                linkedDeviceCount: Number(r.linkedDeviceCount ?? 0),
                 lastSyncAt: r.lastSyncAt ? new Date(r.lastSyncAt).toISOString() : null,
                 lastBodySyncAt: r.lastBodySyncAt ? new Date(r.lastBodySyncAt).toISOString() : null,
                 updatedAt: new Date(r.updatedAt).toISOString(),
@@ -98,15 +109,18 @@ sessions.get("/:id", async (c) => {
         parentId: string | null;
         deviceLastSeenAt: number | null;
         deviceLabel: string | null;
+        shared: number;
     }>(
         `SELECT m.title, m.status, m.device_id AS deviceId, m.agent, m.model, m.cost,
                 m.last_input AS lastInput, m.last_output AS lastOutput, m.last_reasoning AS lastReasoning,
                 m.last_cache_read AS lastCacheRead, m.last_cache_write AS lastCacheWrite,
                 m.msg_user AS msgUser, m.msg_assistant AS msgAssistant,
                 m.session_created_at AS sessionCreatedAt, m.last_sync_at AS lastSyncAt, m.parent_id AS parentId,
-                d.last_seen_at AS deviceLastSeenAt, d.label AS deviceLabel
+                d.last_seen_at AS deviceLastSeenAt, d.label AS deviceLabel,
+                CASE WHEN s.session_id IS NULL THEN 0 ELSE 1 END AS shared
          FROM sessions_meta m
          LEFT JOIN devices d ON d.id = m.device_id
+         LEFT JOIN session_share s ON s.session_id = m.id AND s.user_id = m.user_id
          WHERE m.id = ? AND m.user_id = ?`,
         id,
         userId,
@@ -114,6 +128,16 @@ sessions.get("/:id", async (c) => {
     if (!meta) {
         return getBaseResponse({ success: false, status: 404, error: "session not found" });
     }
+
+    const linkedRows = await d1All<{ deviceId: string; label: string; lastSeenAt: number | null }>(
+        `SELECT l.device_id AS deviceId, d.label, d.last_seen_at AS lastSeenAt
+         FROM session_link l
+         INNER JOIN devices d ON d.id = l.device_id
+         WHERE l.user_id = ? AND l.session_id = ?
+         ORDER BY l.linked_at ASC`,
+        userId,
+        id,
+    );
 
     // 명령 대상 후보 = 이 세션을 가진 내 기기 중 활성(heartbeat 2분)
     const locationRows = await d1All<{ deviceId: string; label: string; lastSeenAt: number | null }>(
@@ -189,6 +213,13 @@ sessions.get("/:id", async (c) => {
                 deviceLastSeenAt: meta.deviceLastSeenAt
                     ? new Date(meta.deviceLastSeenAt).toISOString()
                     : null,
+                hostLabel: meta.deviceLabel ?? null,
+                shared: meta.shared === 1,
+                linkedDevices: linkedRows.map((row) => ({
+                    deviceId: row.deviceId,
+                    label: row.label,
+                    lastSeenAt: row.lastSeenAt ? new Date(row.lastSeenAt).toISOString() : null,
+                })),
             },
             approvals: approvals.map((a) => ({ ...a, message: a.message ?? null })),
             messages: thread.messages,

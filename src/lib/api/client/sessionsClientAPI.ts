@@ -9,6 +9,9 @@ export interface SessionRow {
     lastBodySyncAt: string | null;
     updatedAt: string;
     live: boolean;
+    shared: boolean;
+    hostLabel: string | null;
+    linkedDeviceCount: number;
 }
 
 export interface SessionListResult {
@@ -57,6 +60,12 @@ export interface SessionStats {
     createdAt: string | null;
 }
 
+export interface LinkedDevice {
+    deviceId: string;
+    label: string;
+    lastSeenAt: string | null;
+}
+
 export interface SessionInfo {
     id: string;
     title: string;
@@ -68,6 +77,9 @@ export interface SessionInfo {
     deviceLastSeenAt: string | null;
     parentId: string | null;
     readOnly: boolean;
+    hostLabel: string | null;
+    shared: boolean;
+    linkedDevices: LinkedDevice[];
 }
 
 export interface SessionDetail {
