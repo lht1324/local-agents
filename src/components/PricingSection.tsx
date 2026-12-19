@@ -50,7 +50,7 @@ export default function PricingSection() {
             <div className="mx-auto w-full max-w-6xl px-4 py-16">
                 <h2 className="text-2xl font-bold tracking-tight">Pricing</h2>
                 <p className="mt-2 font-mono text-sm text-go">
-                    30-day free trial. No card required. Nothing auto-starts after the trial.
+                    30-day free trial. No card required. No automatic billing after the trial.
                 </p>
                 <div className="mt-8 grid gap-6 md:grid-cols-2">
                     {PLANS.map((plan) => (

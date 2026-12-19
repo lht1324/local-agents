@@ -101,13 +101,13 @@ export default function LandingPage() {
                         </p>
                         <div className="mt-6 flex gap-3">
                             <Link to="/auth/sign-in" className="rounded bg-go px-4 py-2 font-mono text-sm font-bold text-ink">
-                                Start free trial
+                                Start free
                             </Link>
                             <a href="#how" className="rounded border border-line px-4 py-2 font-mono text-sm text-fog">
                                 See how it works
                             </a>
                         </div>
-                        <p className="mt-3 font-mono text-xs text-dim">30 days free · No credit card required</p>
+                        <p className="mt-3 font-mono text-xs text-dim">30 days free · No card required · No auto-billing</p>
                         <p className="mt-2 font-mono text-xs text-dim">
                             <span className="text-go">$ </span>npx localagents@latest login
                         </p>
@@ -174,7 +174,7 @@ export default function LandingPage() {
                         to="/auth/sign-in"
                         className="inline-block shrink-0 rounded bg-go px-5 py-2.5 font-mono text-sm font-bold text-ink"
                     >
-                        Start free trial
+                        Start free
                     </Link>
                 </div>
             </section>
