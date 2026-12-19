@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { Link } from "react-router";
 import FeaturesSection from "@/components/FeaturesSection";
+import DifferenceSection from "@/components/DifferenceSection";
 import PricingSection from "@/components/PricingSection";
 import { setPageMeta } from "@/lib/meta";
 
@@ -146,6 +147,8 @@ export default function LandingPage() {
             </section>
 
             <FeaturesSection />
+
+            <DifferenceSection />
 
             <section id="how" className="scroll-mt-14 border-t border-line">
                 <div className="mx-auto w-full max-w-6xl px-4 py-16">
