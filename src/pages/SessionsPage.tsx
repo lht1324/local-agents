@@ -55,10 +55,8 @@ export default function SessionsPage() {
                                     <p className="mt-1 flex flex-wrap items-center gap-2 font-mono text-xs">
                                         {row.live ? (
                                             <span className="text-go">● live</span>
-                                        ) : row.shared ? (
-                                            <span className="text-dim">shared</span>
                                         ) : (
-                                            <span className="text-warn">not shared</span>
+                                            <span className="text-dim">shared</span>
                                         )}
                                         <span className={row.status === "active" ? "text-go" : "text-dim"}>
                                             {row.status}
@@ -71,17 +69,21 @@ export default function SessionsPage() {
                                         ) : null}
                                         <span className="text-dim">{synced ? `synced ${synced}` : "no messages yet"}</span>
                                     </p>
-                                    {!row.shared ? (
-                                        <p className="mt-2 break-all font-mono text-xs text-dim">
-                                            Run <span className="text-fog">localagents share {row.id}</span> on the PC that
-                                            has this session.
-                                        </p>
-                                    ) : null}
                                 </Link>
                             </li>
                         );
                     })}
                 </ul>
+            )}
+
+            {!isLoading && !error && items.length > 0 && (
+                <div className="mt-6 rounded border border-line bg-panel px-4 py-3">
+                    <p className="text-sm text-dim">
+                        Do not see a session from one of your PCs? Run{" "}
+                        <span className="font-mono text-xs text-fog">localagents share</span> on that PC, then refresh
+                        this page.
+                    </p>
+                </div>
             )}
         </main>
     );

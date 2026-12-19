@@ -33,12 +33,12 @@ sessions.get("/", async (c) => {
         `SELECT m.id, m.title, m.status, m.last_sync_at AS lastSyncAt,
                 m.last_body_sync_at AS lastBodySyncAt, m.updated_at AS updatedAt,
                 d.label AS hostLabel,
-                CASE WHEN s.session_id IS NULL THEN 0 ELSE 1 END AS shared,
+                1 AS shared,
                 (SELECT COUNT(*) FROM session_link l
                  WHERE l.session_id = m.id AND l.user_id = m.user_id) AS linkedDeviceCount
          FROM sessions_meta m
          LEFT JOIN devices d ON d.id = m.device_id
-         LEFT JOIN session_share s ON s.session_id = m.id AND s.user_id = m.user_id
+         INNER JOIN session_share s ON s.session_id = m.id AND s.user_id = m.user_id
          WHERE m.user_id = ? AND m.parent_id IS NULL
          ORDER BY m.last_body_sync_at DESC NULLS LAST, m.session_created_at DESC`,
         userId,
