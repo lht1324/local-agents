@@ -96,7 +96,7 @@ export default function LandingPage() {
                             Share an OpenCode session between your PCs.
                         </h1>
                         <p className="mt-4 max-w-[65ch] text-dim">
-                            Full history and context travel with the session. Link it once and both PCs stay in sync.
+                            Full history and context come with the session. Link it once and both PCs stay in sync.
                             Check in from the web when you are away.
                         </p>
                         <div className="mt-6 flex gap-3">

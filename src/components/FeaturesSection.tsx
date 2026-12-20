@@ -1,13 +1,13 @@
 const PC_POINTS = [
-    "Share once — full history and context travel",
-    "Both PCs stay in sync automatically",
-    "Continue on whichever PC you are at",
+    "Share once. Full history and context come with it.",
+    "Both PCs stay in sync automatically.",
+    "Continue from either PC.",
 ] as const;
 
 const WEB_POINTS = [
-    "Watch sessions as they work",
-    "Send instructions or questions",
-    "Approve with a tap",
+    "Watch sessions live.",
+    "Send instructions or questions.",
+    "Approve tool requests from your phone.",
 ] as const;
 
 export default function FeaturesSection() {
