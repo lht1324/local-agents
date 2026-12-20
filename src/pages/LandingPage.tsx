@@ -35,18 +35,13 @@ const TRANSCRIPT = [
     { text: "$ localagents share", tone: "prompt" },
     { text: "  sharing ses_f7c0d15f [####################] 420/420", tone: "out" },
     { text: "shared ses_f7c0d15f — uploaded 420 messages.", tone: "out" },
-    { text: "this device is linked. on another PC: localagents link", tone: "out" },
     { text: "", tone: "out" },
     { text: "$ localagents link", tone: "prompt" },
     { text: "1 shared session: TailoredAd", tone: "out" },
-    { text: "  folder: /Users/you/projects/tailored-ad", tone: "out" },
-    { text: "  linking ses_f7c0d15f [####################] 420/420", tone: "out" },
     { text: "Linked 1 session:", tone: "out" },
-    { text: "  TailoredAd → /Users/you/projects/tailored-ad (applied 420)", tone: "out" },
-    { text: "open the session in OpenCode. if it is not listed, reopen the app.", tone: "out" },
+    { text: "  TailoredAd → ~/projects/tailored-ad (applied 420)", tone: "out" },
     { text: "", tone: "out" },
-    { text: "# optional, from the web:", tone: "dim" },
-    { text: "#   bash  npm run build        [Allow]  [Deny]", tone: "dim" },
+    { text: "# optional, from the web: [Allow] [Deny]", tone: "dim" },
 ] as const;
 
 type Step = {
