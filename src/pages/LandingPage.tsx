@@ -33,13 +33,13 @@ const PHONE_STEPS = [
 
 const TRANSCRIPT = [
     { text: "$ localagents share", tone: "prompt" },
-    { text: "  sharing ses_f7c0d15f [####################] 420/420", tone: "out" },
-    { text: "shared ses_f7c0d15f — uploaded 420 messages.", tone: "out" },
+    { text: "  sharing ses_abcde123 [####################] 420/420", tone: "out" },
+    { text: "shared ses_abcde123 — uploaded 420 messages.", tone: "out" },
     { text: "", tone: "out" },
     { text: "$ localagents link", tone: "prompt" },
-    { text: "1 shared session: TailoredAd", tone: "out" },
+    { text: "1 shared session: AcmeApp", tone: "out" },
     { text: "Linked 1 session:", tone: "out" },
-    { text: "  TailoredAd → ~/projects/tailored-ad (applied 420)", tone: "out" },
+    { text: "  AcmeApp → ~/projects/acme-app (applied 420)", tone: "out" },
     { text: "", tone: "out" },
     { text: "# optional, from the web: [Allow] [Deny]", tone: "dim" },
 ] as const;
