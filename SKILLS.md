@@ -36,7 +36,6 @@
 | shadcn | shadcn/ui | shadcn 컴포넌트 설치·관리·스타일링 |
 | migrate-radix-to-base | shadcn/ui | Radix → Base UI 마이그레이션 |
 | full-output-enforcement | Leonxlnx/taste-skill | 코드 생성 잘림 방지 |
-| remove-ai-slops | code-yeongyu/oh-my-openagent | AI 코드 냄새·테스트 slop 제거 (변경분 기준, 회귀 테스트로 동작 고정) |
 | customize-opencode | built-in | opencode 자체 설정 관리 |
 | ponytail | (글로벌) | 최소한의 해법 (YAGNI) |
 | ponytail-audit / review / gain / debt / help | dietrichgebert/ponytail | ponytail 부가 도구 (코드 감사·리뷰·이득/부채 분석) |
@@ -50,6 +49,7 @@
 | tracker | (글로벌) | Hellyeah/tracker 소스 계측 |
 | hellyeah | (글로벌) | Hellyeah CLI 광고 캠페인 운영 |
 | copywriting | (글로벌) | 마케팅 카피 작성 |
+| no-ai-slop | petergyang/no-ai-slop | 글·카피의 AI slop 패턴 제거 (문체 유지, 검출 모드 포함) |
 | cro | (글로벌) | 전환율 최적화 |
 | signup | (글로벌) | 가입 플로우 최적화 |
 | onboarding | (글로벌) | 온보딩/활성화 최적화 |
