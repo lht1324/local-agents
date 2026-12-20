@@ -3,6 +3,7 @@ import { Link } from "react-router";
 import FeaturesSection from "@/components/FeaturesSection";
 import DifferenceSection from "@/components/DifferenceSection";
 import PricingSection from "@/components/PricingSection";
+import FaqSection from "@/components/FaqSection";
 import { setPageMeta } from "@/lib/meta";
 
 const SETUP_STEPS = [
@@ -165,6 +166,8 @@ export default function LandingPage() {
             </section>
 
             <PricingSection />
+
+            <FaqSection />
 
             <section className="border-t border-line">
                 <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-4 py-16 md:flex-row md:items-center md:justify-between">
