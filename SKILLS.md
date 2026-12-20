@@ -36,6 +36,7 @@
 | shadcn | shadcn/ui | shadcn 컴포넌트 설치·관리·스타일링 |
 | migrate-radix-to-base | shadcn/ui | Radix → Base UI 마이그레이션 |
 | full-output-enforcement | Leonxlnx/taste-skill | 코드 생성 잘림 방지 |
+| remove-ai-slops | code-yeongyu/oh-my-openagent | AI 코드 냄새·테스트 slop 제거 (변경분 기준, 회귀 테스트로 동작 고정) |
 | customize-opencode | built-in | opencode 자체 설정 관리 |
 | ponytail | (글로벌) | 최소한의 해법 (YAGNI) |
 | ponytail-audit / review / gain / debt / help | dietrichgebert/ponytail | ponytail 부가 도구 (코드 감사·리뷰·이득/부채 분석) |
