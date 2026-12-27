@@ -1,5 +1,7 @@
 import { cloudGet, cloudPost } from "./cloud";
 import { readState } from "./device";
+import { canonicalJson, decryptContentText, encryptContent, rowAadBytes } from "./e2ee";
+import { getSessionKey } from "./e2eeStore";
 import {
     applySessionState,
     applyTabPackageUpsert,
@@ -25,6 +27,10 @@ export interface SharedSession {
     deletedAt: string | null;
     downCursor: { timeCreated: number; id: string } | null;
     upCursor: { timeCreated: number } | null;
+    encryptionMode?: string;
+    shareId?: string | null;
+    shareEpoch?: number;
+    keyVersion?: number;
 }
 
 interface RawRow {
@@ -44,6 +50,93 @@ interface RawPart {
     timeCreated: number;
     timeUpdated: number | null;
     data: string;
+}
+
+interface PrivateMessageWire {
+    id: string;
+    timeCreated: number;
+    timeUpdated: number | null;
+    payload: string;
+    deviceId?: string;
+}
+
+interface PrivatePartWire {
+    messageId: string;
+    ordinal: number;
+    timeCreated: number;
+    timeUpdated: number | null;
+    payload: string;
+    deviceId?: string;
+}
+
+interface PrivateStateWire {
+    updatedAt: number;
+    payload: string;
+    deviceId?: string;
+}
+
+interface PrivateLogResponse {
+    shareId?: string | null;
+    shareEpoch?: number;
+    keyVersion?: number;
+    messages: PrivateMessageWire[];
+    parts: PrivatePartWire[];
+    state: PrivateStateWire | null;
+    hasMore: boolean;
+    total: number | null;
+    nextCursor: { timeCreated: number; id: string } | null;
+}
+
+interface PrivateContext {
+    userId: string;
+    deviceId: string;
+    shareId: string;
+    shareEpoch: number;
+    keyVersion: number;
+    key: Uint8Array;
+}
+
+function privateContext(session: SharedSession): PrivateContext | null {
+    if (session.encryptionMode !== "private") {
+        return null;
+    }
+    const state = readState();
+    if (!state?.userId || !state.deviceId) {
+        return null;
+    }
+    const shareId = session.shareId ?? null;
+    if (!shareId) {
+        return null;
+    }
+    const shareEpoch = session.shareEpoch ?? 1;
+    const keyVersion = session.keyVersion ?? 1;
+    const stored = getSessionKey(session.sessionId);
+    if (
+        !stored ||
+        stored.shareId !== shareId ||
+        stored.shareEpoch !== shareEpoch ||
+        stored.keyVersion !== keyVersion
+    ) {
+        return null;
+    }
+    return {
+        userId: state.userId,
+        deviceId: state.deviceId,
+        shareId,
+        shareEpoch,
+        keyVersion,
+        key: stored.key,
+    };
+}
+
+function aadBase(ctx: PrivateContext, sessionId: string) {
+    return {
+        userId: ctx.userId,
+        sessionId,
+        shareId: ctx.shareId,
+        shareEpoch: ctx.shareEpoch,
+        keyVersion: ctx.keyVersion,
+    };
 }
 
 // assistant 행의 data에 time.completed가 있으면 완료된 답변이다.
@@ -91,6 +184,10 @@ export interface ShareInfo {
     title: string | null;
     sharedAt: string;
     updatedAt: string | null;
+    encryptionMode?: string;
+    shareId?: string | null;
+    shareEpoch?: number;
+    keyVersion?: number;
 }
 
 // 사용자의 모든 공유 세션. link 선택기는 이 목록을 써야 한다 (연동 전 기기도 보여야 함).
@@ -99,9 +196,22 @@ export async function listShares(): Promise<ShareInfo[]> {
     return body.data?.sessions ?? [];
 }
 
-export async function shareSession(sessionId: string): Promise<void> {
-    await cloudPost("/api/daemon/session-messages/share", { sessionId });
+export async function shareSession(
+    sessionId: string,
+    options?: { mode?: "standard" | "private"; shareId?: string },
+): Promise<{ encryptionMode?: string; shareId?: string; shareEpoch?: number; keyVersion?: number }> {
+    const payload: Record<string, unknown> = { sessionId };
+    if (options?.mode) {
+        payload.mode = options.mode;
+    }
+    if (options?.shareId) {
+        payload.shareId = options.shareId;
+    }
+    const body = (await cloudPost("/api/daemon/session-messages/share", payload)) as {
+        data?: { encryptionMode?: string; shareId?: string; shareEpoch?: number; keyVersion?: number };
+    };
     sharedCache = null;
+    return body.data ?? {};
 }
 
 export async function linkSession(sessionId: string): Promise<void> {
@@ -122,7 +232,12 @@ export async function uploadSession(
     full = false,
     onProgress?: (done: number, total: number) => void,
     repairLimit?: number,
+    session?: SharedSession,
 ): Promise<number> {
+    const ctx = session?.encryptionMode === "private" ? privateContext(session) : null;
+    if (session?.encryptionMode === "private" && !ctx) {
+        throw new Error("private session key is not available");
+    }
     const watermark = full ? null : await uploadWatermark(sessionId);
     const afterMark = readRawMessages(sessionId, watermark);
     let candidates = afterMark;
@@ -160,31 +275,92 @@ export async function uploadSession(
             return;
         }
         const ids = batch.map((row) => row.id);
-        const parts = readRawSessionParts(sessionId, ids).map((part) => ({
-            messageId: part.messageId,
-            ordinal: part.ordinal,
-            type: part.type,
-            callId: part.callId,
-            timeCreated: part.createdAt,
-            timeUpdated: part.updatedAt,
-            data: part.data,
-        }));
-        await cloudPost("/api/daemon/session-messages", {
-            sessionId,
-            messages: batch,
-            parts,
-            state: state
+        const localParts = readRawSessionParts(sessionId, ids);
+        if (ctx) {
+            const base = aadBase(ctx, sessionId);
+            const messages = batch.map((row) => ({
+                id: row.id,
+                timeCreated: row.timeCreated,
+                timeUpdated: row.timeUpdated ?? null,
+                deviceId: ctx.deviceId,
+                payload: encryptContent(
+                    ctx.key,
+                    canonicalJson({ type: row.type, data: row.data }),
+                    rowAadBytes({ ...base, kind: "message", id: row.id }),
+                ),
+            }));
+            const parts = localParts.map((part) => ({
+                messageId: part.messageId,
+                ordinal: part.ordinal,
+                timeCreated: part.createdAt,
+                timeUpdated: part.updatedAt,
+                deviceId: ctx.deviceId,
+                payload: encryptContent(
+                    ctx.key,
+                    canonicalJson({ type: part.type, callId: part.callId ?? null, data: part.data }),
+                    rowAadBytes({
+                        ...base,
+                        kind: "part",
+                        messageId: part.messageId,
+                        ordinal: part.ordinal,
+                    }),
+                ),
+            }));
+            const privateState = state
                 ? {
-                      title: state.title,
-                      directory: state.directory,
-                      agent: state.agent,
-                      model: state.model,
-                      revert: state.revert,
-                      parentId: state.parentId,
                       updatedAt: state.updatedAt,
+                      deviceId: ctx.deviceId,
+                      payload: encryptContent(
+                          ctx.key,
+                          canonicalJson({
+                              title: state.title,
+                              directory: state.directory,
+                              agent: state.agent,
+                              model: state.model,
+                              revert: state.revert,
+                              parentId: state.parentId,
+                              provider: null,
+                          }),
+                          rowAadBytes({ ...base, kind: "state" }),
+                      ),
                   }
-                : null,
-        });
+                : null;
+            await cloudPost("/api/daemon/session-messages", {
+                sessionId,
+                shareId: ctx.shareId,
+                shareEpoch: ctx.shareEpoch,
+                keyVersion: ctx.keyVersion,
+                messages,
+                parts,
+                state: privateState,
+            });
+        } else {
+            const parts = localParts.map((part) => ({
+                messageId: part.messageId,
+                ordinal: part.ordinal,
+                type: part.type,
+                callId: part.callId,
+                timeCreated: part.createdAt,
+                timeUpdated: part.updatedAt,
+                data: part.data,
+            }));
+            await cloudPost("/api/daemon/session-messages", {
+                sessionId,
+                messages: batch,
+                parts,
+                state: state
+                    ? {
+                          title: state.title,
+                          directory: state.directory,
+                          agent: state.agent,
+                          model: state.model,
+                          revert: state.revert,
+                          parentId: state.parentId,
+                          updatedAt: state.updatedAt,
+                      }
+                    : null,
+            });
+        }
         sent += batch.length;
         batch = [];
         bytes = 0;
@@ -192,7 +368,7 @@ export async function uploadSession(
     };
 
     for (const row of rows) {
-        const size = JSON.stringify(row.data).length + 256;
+        const size = JSON.stringify(row.data).length * (ctx ? 2 : 1) + 256;
         if (bytes + size > CHUNK_BYTES && batch.length > 0) {
             await flush();
         }
@@ -226,6 +402,94 @@ interface LogResponse {
     nextCursor: { timeCreated: number; id: string } | null;
 }
 
+function nullableString(value: unknown): string | null {
+    return typeof value === "string" ? value : null;
+}
+
+function decryptPrivatePage(
+    wire: PrivateLogResponse,
+    ctx: PrivateContext,
+    sessionId: string,
+): LogResponse {
+    if (
+        wire.shareId !== ctx.shareId ||
+        (wire.shareEpoch ?? 1) !== ctx.shareEpoch ||
+        (wire.keyVersion ?? 1) !== ctx.keyVersion
+    ) {
+        throw new Error("private share metadata changed");
+    }
+    const base = aadBase(ctx, sessionId);
+    const messages: RawRow[] = (Array.isArray(wire.messages) ? wire.messages : []).map((message) => {
+        const plain = JSON.parse(
+            decryptContentText(
+                ctx.key,
+                message.payload,
+                rowAadBytes({ ...base, kind: "message", id: message.id }),
+            ),
+        ) as { type?: unknown; data?: unknown };
+        if (typeof plain.type !== "string" || typeof plain.data !== "string") {
+            throw new Error("invalid private message payload");
+        }
+        return {
+            id: message.id,
+            type: plain.type,
+            timeCreated: message.timeCreated,
+            timeUpdated: message.timeUpdated,
+            data: plain.data,
+            deviceId: message.deviceId ?? "",
+        };
+    });
+    const parts: RawPart[] = (Array.isArray(wire.parts) ? wire.parts : []).map((part) => {
+        const plain = JSON.parse(
+            decryptContentText(
+                ctx.key,
+                part.payload,
+                rowAadBytes({
+                    ...base,
+                    kind: "part",
+                    messageId: part.messageId,
+                    ordinal: part.ordinal,
+                }),
+            ),
+        ) as { type?: unknown; callId?: unknown; data?: unknown };
+        if (typeof plain.type !== "string" || typeof plain.data !== "string") {
+            throw new Error("invalid private part payload");
+        }
+        return {
+            messageId: part.messageId,
+            ordinal: part.ordinal,
+            type: plain.type,
+            callId: typeof plain.callId === "string" ? plain.callId : null,
+            timeCreated: part.timeCreated,
+            timeUpdated: part.timeUpdated,
+            data: plain.data,
+        };
+    });
+    let state: LogResponse["state"] = null;
+    if (wire.state) {
+        const plain = JSON.parse(
+            decryptContentText(ctx.key, wire.state.payload, rowAadBytes({ ...base, kind: "state" })),
+        ) as Record<string, unknown>;
+        state = {
+            title: nullableString(plain.title),
+            agent: nullableString(plain.agent),
+            model: nullableString(plain.model),
+            revert: nullableString(plain.revert),
+            parentId: nullableString(plain.parentId),
+            deletedAt: null,
+            updatedAt: wire.state.updatedAt,
+        };
+    }
+    return {
+        messages,
+        parts,
+        state,
+        hasMore: wire.hasMore,
+        total: wire.total,
+        nextCursor: wire.nextCursor,
+    };
+}
+
 // 커서 이후 행을 받아 로컬 SQLite에 적용한다. 여러 페이지를 끝까지 받는다.
 export async function downloadSession(
     sessionId: string,
@@ -235,6 +499,7 @@ export async function downloadSession(
     onProgress?: (done: number, total: number | null) => void,
     // 처음 받는 탭은 사용자가 고른 폴더를 쓴다.
     directoryOverride?: string | null,
+    session?: SharedSession,
 ): Promise<{
     applied: number;
     incoming: number;
@@ -243,6 +508,10 @@ export async function downloadSession(
     title: string | null;
     cursor: { timeCreated: number; id: string } | null;
 }> {
+    const ctx = session?.encryptionMode === "private" ? privateContext(session) : null;
+    if (session?.encryptionMode === "private" && !ctx) {
+        throw new Error("private session key is not available");
+    }
     let current = cursor;
     let applied = 0;
     // 이 기기가 올린 행은 "새 메시지 알림"에서 뺀다. (자기 쓰기를 다시 받는 것뿐이다)
@@ -258,11 +527,15 @@ export async function downloadSession(
             qs.set("sinceTime", String(current.timeCreated));
             qs.set("sinceId", current.id);
         }
-        const body = (await cloudGet(`/api/daemon/session-messages?${qs.toString()}`)) as { data?: LogResponse };
-        const data = body.data;
-        if (!data) {
+        const body = (await cloudGet(`/api/daemon/session-messages?${qs.toString()}`)) as {
+            data?: LogResponse | PrivateLogResponse;
+        };
+        if (!body.data) {
             break;
         }
+        const data: LogResponse = ctx
+            ? decryptPrivatePage(body.data as PrivateLogResponse, ctx, sessionId)
+            : (body.data as LogResponse);
         if (data.state?.title) {
             title = data.state.title;
         }
@@ -354,6 +627,7 @@ export interface SyncResult {
 // 탭별로 마지막으로 본 버전/커서. 이 값이 그대로면 Neon 조회를 건너뛴다.
 const gateSeen = new Map<string, string>();
 const uploadSeen = new Map<string, number>();
+const shareSeen = new Map<string, string>();
 // 턴이 끝날 때까지 수신 행 수를 모아 둔다. (알림을 턴 단위로 한 번만)
 const pendingIncoming = new Map<string, number>();
 // 버전 게이트가 오래 고정되지 않도록 주기적으로 한 번은 확인한다.
@@ -371,12 +645,27 @@ export async function syncShared(options?: { repairLimit?: number }): Promise<Sy
         if (!sessionExists(session.sessionId)) {
             continue;
         }
+        if (session.encryptionMode === "private" && !privateContext(session)) {
+            // 승인/키 전달 전이거나 share_id·epoch가 바뀐 상태다. 키가 준비되면 다음 주기에 처리한다.
+            continue;
+        }
+        const shareKey =
+            session.encryptionMode === "private"
+                ? `${session.shareId ?? ""}:${session.shareEpoch ?? 1}:${session.keyVersion ?? 1}`
+                : "standard";
+        if (shareSeen.get(session.sessionId) !== shareKey) {
+            shareSeen.set(session.sessionId, shareKey);
+            gateSeen.delete(session.sessionId);
+            gateSeenAt.delete(session.sessionId);
+            uploadSeen.delete(session.sessionId);
+            pendingIncoming.delete(session.sessionId);
+        }
         // 업로드: 로컬 최신 시각이 그대로면 서버 워터마크도 물어보지 않는다.
         const localAt = maxLocalUpdated(session.sessionId);
         const prevUpload = uploadSeen.get(session.sessionId);
         if (options?.repairLimit !== undefined || prevUpload === undefined || localAt > prevUpload) {
             try {
-                uploaded += await uploadSession(session.sessionId, false, undefined, options?.repairLimit);
+                uploaded += await uploadSession(session.sessionId, false, undefined, options?.repairLimit, session);
                 uploadSeen.set(session.sessionId, localAt);
             } catch {
                 // 다음 주기가 잡는다
@@ -393,7 +682,14 @@ export async function syncShared(options?: { repairLimit?: number }): Promise<Sy
             continue;
         }
         try {
-            const result = await downloadSession(session.sessionId, session.downCursor);
+            const result = await downloadSession(
+                session.sessionId,
+                session.downCursor,
+                1_000,
+                undefined,
+                undefined,
+                session,
+            );
             session.downCursor = result.cursor;
             gateSeenAt.set(session.sessionId, Date.now());
             if (gate !== null) {

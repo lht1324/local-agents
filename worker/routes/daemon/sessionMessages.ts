@@ -1141,6 +1141,7 @@ daemonLog.get("/shared", async (c) => {
          LEFT JOIN sessions_meta m ON m.id = l.session_id
          LEFT JOIN device_cursor c
             ON c.user_id = l.user_id AND c.device_id = l.device_id AND c.session_id = l.session_id
+           AND c.share_id IS s.share_id
          WHERE l.user_id = ? AND l.device_id = ?`,
         userId,
         deviceId,

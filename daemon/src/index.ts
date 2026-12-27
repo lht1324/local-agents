@@ -2,6 +2,7 @@
 import { apiGet, discoverServer, type DiscoveredServer } from "./server";
 import { cloudGet } from "./cloud";
 import { hostInfo, readState, writeState, baseUrl, clearState } from "./device";
+import { clearE2eeStore } from "./e2eeStore";
 import { ensureService, installPlugin, installService, stopService, uninstallService } from "./service";
 import { forkAndRegister } from "./fork";
 import { ensureServer, killOwned, type ManagedServer } from "./serve";
@@ -108,6 +109,7 @@ async function onUninstall(): Promise<void> {
     }
     const service = uninstallService();
     clearState();
+    clearE2eeStore();
     console.log(service.message);
     console.log("localagents is no longer running on this machine.");
 }
