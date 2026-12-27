@@ -8,8 +8,12 @@
     "scripts": {
         "build": "tsc",
         "dev": "tsc --watch",
+        "test": "npm run build && node --test test/*.test.mjs",
         "prepublishOnly": "npm run clean && npm run build",
         "clean": "rm -rf dist"
+    },
+    "dependencies": {
+        "@noble/hashes": "2.5.0"
     },
     "devDependencies": {
         "@types/node": "26.6.3",

@@ -87,9 +87,9 @@ R_sign_sk = HKDF(R_seed, "localagents/e2ee/recovery-sign/v1")
 - 입력은 화면에 보이지 않게 받고 확인 입력을 한 번 더 받는다.
 - 복구 비밀번호와 `R_seed` 평문은 저장하거나 로그에 남기지 않는다.
 
-Argon2id 기본값은 메모리 64MiB(`m=65536`), 반복 3회(`t=3`), 병렬 1(`p=1`), 16바이트 랜덤 salt다. 서버는 KDF 파라미터 상한을 두고 비정상적으로 큰 값을 거부한다. 파라미터는 복구 레코드에 저장하므로 후속 상향도 가능하다.
+Argon2id 기본값은 메모리 64MiB(`m=65536`), 반복 3회(`t=3`), 병렬 1(`p=1`), 16바이트 랜덤 salt다. 서버와 클라이언트는 `m` 8192..262144, `t` 1..10, `p` 1..4, `m >= 8 * p` 범위를 검증하고 벗어난 파라미터를 거부한다. 파라미터는 복구 레코드에 저장하므로 후속 상향도 가능하다.
 
-서명과 AAD 대상은 도메인 분리 문자열을 포함한 결정적 인코딩(canonical JSON 또는 동등한 고정 인코딩)을 쓴다.
+서명과 AAD 대상은 canonical JSON을 쓴다. 객체 키는 사전순 정렬, 공백 없음, UTF-8이며 `undefined`와 `NaN`/`Infinity`는 거부한다. 도메인 문자열은 각 AAD 입력 객체의 `domain` 필드에 포함한다.
 
 ### 내용 암호문
 
@@ -103,14 +103,13 @@ Argon2id 기본값은 메모리 64MiB(`m=65536`), 반복 3회(`t=3`), 병렬 1(`
 }
 ```
 
-`flags`는 압축 여부를 나타내며, 압축은 암호화 전에만 한다. AAD는 최소한 다음을 묶는다.
+`flags`는 압축 여부를 나타낸다. `-`는 비압축, `g`는 암호화 전 gzip 압축이다. 내용 암호문의 `ct`는 AES-GCM 암호문과 16바이트 태그를 합친 값이다. AAD는 다음 canonical JSON 객체로 만든 UTF-8 바이트다.
 
-- 프로토콜/용도 문자열
-- `user_id`, `session_id`, `share_id`
-- `mode = private`, `share_epoch`, `key_version`
-- 행 종류, 행 ID, 필드명, part ordinal
+- message: `{"domain":"localagents/e2ee/row/v1","user_id":"...","session_id":"...","share_id":"...","share_epoch":1,"key_version":1,"kind":"message","id":"..."}`
+- part: 같은 필드에 `kind:"part"`, `message_id`, `ordinal`
+- state: 같은 필드에 `kind:"state"`
 
-행을 다른 세션·다른 공유본·다른 epoch·다른 필드로 옮기면 복호화가 실패해야 한다.
+행을 다른 세션·다른 공유본·다른 epoch·다른 행 ID/ordinal로 옮기면 복호화가 실패해야 한다.
 
 ### 키 봉투
 
@@ -124,11 +123,21 @@ Argon2id 기본값은 메모리 64MiB(`m=65536`), 반복 3회(`t=3`), 병렬 1(`
 }
 ```
 
-수신자 유형은 `device` 또는 `recovery`다. AAD에 다음을 묶는다.
+수신자 유형은 `device` 또는 `recovery`다. 임시 X25519 키와 수신자 공개키로 `sharedSecret`을 만들고 `HKDF-SHA256(sharedSecret, salt=epk raw 32바이트, info="localagents/e2ee/envelope/v1", length=32)`로 AES-256-GCM 키를 유도한 뒤 `K_s`를 암호화한다. AAD는 다음 canonical JSON 객체다.
 
-- `user_id`, `session_id`, `share_id`, `share_epoch`, `key_version`
-- `recipient_type`, `recipient_id`(기기 ID 또는 복구 키 ID)
-- 발신 기기 ID
+```json
+{
+  "domain": "localagents/e2ee/envelope/v1",
+  "user_id": "...",
+  "session_id": "...",
+  "share_id": "...",
+  "share_epoch": 1,
+  "key_version": 1,
+  "recipient_type": "device",
+  "recipient_id": "device-id-or-recovery-key-id",
+  "sender_device_id": "device-a"
+}
+```
 
 ### 복구 레코드
 
@@ -151,8 +160,8 @@ Argon2id 기본값은 메모리 64MiB(`m=65536`), 반복 3회(`t=3`), 병렬 1(`
 }
 ```
 
-- `ct`는 `KEK`로 감싼 `R_seed`다.
-- AAD에 `user_id`, `recovery_key_id`, KDF 파라미터, salt, `enc_pub`, `sign_pub`을 묶는다.
+- `ct`는 `KEK`로 감싼 `R_seed`와 16바이트 GCM 태그다.
+- AAD는 `{"domain":"localagents/e2ee/recovery/v1","v":1,"user_id":"...","recovery_key_id":"...","kdf":{"name":"argon2id","params":{"m":65536,"t":3,"p":1},"salt":"..."},"enc_pub":"...","sign_pub":"..."}` canonical JSON이다.
 - 클라이언트는 서버가 준 KDF 파라미터를 그대로 무한 신뢰하지 않고 상한을 둔다.
 - `R_seed`를 복호화한 뒤 파생 공개키가 레코드·서명된 로스터와 맞는지 확인한다.
 - 서버에는 비밀번호 검증 해시를 따로 저장하지 않는다. 잘못된 비밀번호는 AEAD 인증 실패로 판별한다.
