@@ -1,4 +1,4 @@
-import { cloudGet, cloudPost } from "./cloud";
+import { cloudDelete, cloudGet, cloudPost } from "./cloud";
 import { readState } from "./device";
 import { canonicalJson, decryptContentText, encryptContent, rowAadBytes } from "./e2ee";
 import { getSessionKey } from "./e2eeStore";
@@ -216,6 +216,11 @@ export async function shareSession(
 
 export async function linkSession(sessionId: string): Promise<void> {
     await cloudPost("/api/daemon/session-messages/link", { sessionId });
+    sharedCache = null;
+}
+
+export async function removeSharedSession(sessionId: string): Promise<void> {
+    await cloudDelete(`/api/daemon/session-messages/share?sessionId=${encodeURIComponent(sessionId)}`);
     sharedCache = null;
 }
 

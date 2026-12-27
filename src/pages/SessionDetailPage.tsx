@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useParams } from "react-router";
+import { Link, Navigate, useParams } from "react-router";
 import MarkdownText from "@/components/MarkdownText";
 import { editCounts, parseToolCall, toolDetail, toolSummary, type ToolCall } from "@/lib/toolFormat";
 import { sessionsClientAPI, type SessionStats as Stats, type ApprovalRow as Approval } from "@/lib/api/client/sessionsClientAPI";
@@ -546,7 +546,10 @@ export default function SessionDetailPage() {
     if (detail.error) {
         return <main className="px-6 py-10 font-mono text-xs text-stop">{detail.error.message}</main>;
     }
-    const info = detail.data!.info;
+    if (!detail.data) {
+        return <Navigate to="/sessions" replace />;
+    }
+    const info = detail.data.info;
 
     const renderSidebar = () => (
         <>

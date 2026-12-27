@@ -80,6 +80,7 @@ interface ShareMeta {
     shareId: string | null;
     shareEpoch: number;
     keyVersion: number;
+    rotationState: string | null;
 }
 
 interface PrivateMessageRow {
@@ -166,9 +167,11 @@ async function getShareMeta(userId: string, sessionId: string): Promise<ShareMet
         shareId: string | null;
         shareEpoch: number;
         keyVersion: number;
+        rotationState: string | null;
     }>(
         `SELECT encryption_mode AS encryptionMode, share_id AS shareId,
-                share_epoch AS shareEpoch, key_version AS keyVersion
+                share_epoch AS shareEpoch, key_version AS keyVersion,
+                rotation_state AS rotationState
          FROM session_share
          WHERE user_id = ? AND session_id = ?
          LIMIT 1`,
@@ -183,6 +186,7 @@ async function getShareMeta(userId: string, sessionId: string): Promise<ShareMet
         shareId: row.shareId ?? null,
         shareEpoch: row.shareEpoch ?? 1,
         keyVersion: row.keyVersion ?? 1,
+        rotationState: row.rotationState ?? null,
     };
 }
 
@@ -377,6 +381,9 @@ daemonLog.post("/", async (c) => {
     if (share.encryptionMode === "private") {
         if (!isE2eeEnabled()) {
             return getBaseResponse({ success: false, status: 404, error: "private sessions are not enabled" });
+        }
+        if (share.rotationState === "staging") {
+            return getBaseResponse({ success: false, status: 409, error: "key rotation is in progress" });
         }
         const shareId = str(body.shareId);
         const shareEpoch = num(body.shareEpoch);

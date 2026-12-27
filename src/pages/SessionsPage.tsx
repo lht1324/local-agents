@@ -1,4 +1,6 @@
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { Lock } from "lucide-react";
 import { Link } from "react-router";
 import SessionsEmptyState from "@/components/SessionsEmptyState";
 import { sessionsClientAPI, type SessionRow } from "@/lib/api/client/sessionsClientAPI";
@@ -23,6 +25,7 @@ function relativeTime(iso: string | null): string | null {
 }
 
 export default function SessionsPage() {
+    const [lockedOpen, setLockedOpen] = useState(false);
     const { data, isLoading, error } = useQuery({
         queryKey: ["sessions"],
         queryFn: sessionsClientAPI.getSessions,
@@ -48,6 +51,28 @@ export default function SessionsPage() {
                 <ul className="mt-4 space-y-2">
                     {items.map((row) => {
                         const synced = relativeTime(row.lastBodySyncAt);
+                        if (row.encryptionMode === "private") {
+                            return (
+                                <li key={row.id} className="rounded border border-line bg-panel p-4">
+                                    <button
+                                        type="button"
+                                        onClick={() => setLockedOpen(true)}
+                                        className="block w-full text-left"
+                                    >
+                                        <span className="flex items-center gap-2 font-bold">
+                                            <Lock className="size-4 text-dim" aria-hidden="true" />
+                                            Private session
+                                        </span>
+                                        <p className="mt-1 flex flex-wrap items-center gap-2 font-mono text-xs">
+                                            <span className="text-dim">locked</span>
+                                            <span className="text-dim">
+                                                {synced ? `synced ${synced}` : "no messages yet"}
+                                            </span>
+                                        </p>
+                                    </button>
+                                </li>
+                            );
+                        }
                         return (
                             <li key={row.id} className="rounded border border-line bg-panel p-4">
                                 <Link to={`/sessions/${row.id}`} className="block">
@@ -83,6 +108,32 @@ export default function SessionsPage() {
                         <span className="font-mono text-xs text-fog">localagents share</span> on that PC, then refresh
                         this page.
                     </p>
+                </div>
+            )}
+
+            {lockedOpen && (
+                <div
+                    className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="private-session-lock-title"
+                >
+                    <div className="w-full max-w-sm rounded border border-line bg-panel p-5">
+                        <h2 id="private-session-lock-title" className="flex items-center gap-2 font-mono text-base font-bold">
+                            <Lock className="size-4 text-dim" aria-hidden="true" />
+                            Private session
+                        </h2>
+                        <p className="mt-2 text-sm text-dim">
+                            Private sessions can't be viewed in the web inbox.
+                        </p>
+                        <button
+                            type="button"
+                            onClick={() => setLockedOpen(false)}
+                            className="mt-4 rounded border border-line px-3 py-1.5 font-mono text-xs text-fog hover:border-fog"
+                        >
+                            Close
+                        </button>
+                    </div>
                 </div>
             )}
         </main>

@@ -1237,6 +1237,31 @@ export function applySessionState(
     }
 }
 
+// recover의 `Replace local copy`용. 세션 행은 남기고 메시지·파트만 지운다.
+export function clearLocalSessionData(sessionId: string): void {
+    const path = dbPath();
+    if (!path) {
+        return;
+    }
+    const db = openSqlite(path);
+    try {
+        for (const [table, column] of [
+            ["session_message", "session_id"],
+            ["session_part", "session_id"],
+            ["message", "session_id"],
+            ["part", "session_id"],
+        ]) {
+            try {
+                db.prepare(`DELETE FROM ${table} WHERE ${column} = ?`).run(sessionId);
+            } catch {
+                // 존재하지 않는 테이블/flavor는 무시
+            }
+        }
+    } finally {
+        db.close();
+    }
+}
+
 // 최근 N행. 시작 시 복구 스윕에 쓴다 (중단된 답변이 워터마크 뒤로 밀린 경우).
 export function readRecentMessages(sessionId: string, limit: number): RawMessageRow[] {
     const path = dbPath();

@@ -38,6 +38,10 @@ function isBase64UrlKey(value: unknown): value is string {
     return typeof value === "string" && /^[A-Za-z0-9_-]{43}$/.test(value);
 }
 
+function sessionStub(env: AppEnv, sessionId: string): DurableObjectStub {
+    return env.SESSION_ROOM.get(env.SESSION_ROOM.idFromName(`session:${sessionId}`));
+}
+
 function isPlainString(value: unknown, max = 4096): value is string {
     return typeof value === "string" && value.length > 0 && value.length <= max;
 }
@@ -773,15 +777,17 @@ e2ee.post("/link-requests/:id/approve", async (c) => {
                 .prepare(
                     `INSERT INTO session_key_envelopes
                         (user_id, session_id, share_id, share_epoch, key_version,
-                         recipient_type, recipient_id, envelope, created_at)
-                     SELECT ?, ?, ?, ?, ?, 'device', ?, ?, ?
+                         recipient_type, recipient_id, envelope, sender_device_id, created_at)
+                     SELECT ?, ?, ?, ?, ?, 'device', ?, ?, ?, ?
                      WHERE EXISTS (
                         SELECT 1 FROM device_link_requests
                         WHERE request_id = ? AND user_id = ? AND status = 'approved'
                           AND resolved_by_device_id = ? AND resolved_at = ?
                      )
                      ON CONFLICT(session_id, share_id, share_epoch, key_version, recipient_type, recipient_id)
-                     DO UPDATE SET envelope = excluded.envelope, created_at = excluded.created_at`,
+                     DO UPDATE SET envelope = excluded.envelope,
+                                   sender_device_id = excluded.sender_device_id,
+                                   created_at = excluded.created_at`,
                 )
                 .bind(
                     userId,
@@ -791,6 +797,7 @@ e2ee.post("/link-requests/:id/approve", async (c) => {
                     env.keyVersion,
                     request.newDeviceId,
                     env.envelope,
+                    deviceId,
                     now,
                     requestId,
                     userId,
@@ -856,8 +863,12 @@ e2ee.get("/envelopes", async (c) => {
         return getBaseResponse({ success: false, status: 404, error: "share not found" });
     }
     if (recipientType === "recovery") {
-        const rows = await d1All<{ recipientId: string; envelope: string }>(
-            `SELECT recipient_id AS recipientId, envelope
+        const rows = await d1All<{
+            recipientId: string;
+            envelope: string;
+            senderDeviceId: string | null;
+        }>(
+            `SELECT recipient_id AS recipientId, envelope, sender_device_id AS senderDeviceId
              FROM session_key_envelopes
              WHERE user_id = ? AND session_id = ? AND share_id = ?
                AND share_epoch = ? AND key_version = ? AND recipient_type = 'recovery'`,
@@ -869,8 +880,8 @@ e2ee.get("/envelopes", async (c) => {
         );
         return getBaseResponse({ success: true, status: 200, data: { envelopes: rows } });
     }
-    const row = await d1First<{ envelope: string }>(
-        `SELECT envelope FROM session_key_envelopes
+    const row = await d1First<{ envelope: string; senderDeviceId: string | null }>(
+        `SELECT envelope, sender_device_id AS senderDeviceId FROM session_key_envelopes
          WHERE user_id = ? AND session_id = ? AND share_id = ?
            AND share_epoch = ? AND key_version = ?
            AND recipient_type = 'device' AND recipient_id = ?
@@ -885,7 +896,10 @@ e2ee.get("/envelopes", async (c) => {
     return getBaseResponse({
         success: true,
         status: 200,
-        data: { envelope: row?.envelope ?? null },
+        data: {
+            envelope: row?.envelope ?? null,
+            senderDeviceId: row?.senderDeviceId ?? null,
+        },
     });
 });
 
@@ -948,10 +962,12 @@ e2ee.put("/envelopes", async (c) => {
         await d1Run(
             `INSERT INTO session_key_envelopes
                 (user_id, session_id, share_id, share_epoch, key_version,
-                 recipient_type, recipient_id, envelope, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 recipient_type, recipient_id, envelope, sender_device_id, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(session_id, share_id, share_epoch, key_version, recipient_type, recipient_id)
-             DO UPDATE SET envelope = excluded.envelope, created_at = excluded.created_at`,
+             DO UPDATE SET envelope = excluded.envelope,
+                           sender_device_id = excluded.sender_device_id,
+                           created_at = excluded.created_at`,
             userId,
             sessionId,
             shareId,
@@ -960,6 +976,7 @@ e2ee.put("/envelopes", async (c) => {
             recipientType,
             recipientId,
             envelope,
+            deviceId,
             now,
         );
         stored += 1;
@@ -1181,6 +1198,15 @@ e2ee.post("/sessions/:sessionId/rotate/activate", async (c) => {
         }
     } catch {
         return getBaseResponse({ success: false, status: 409, error: "rotation activation conflict" });
+    }
+    // 새 epoch의 전체 스냅샷을 받기 전에 기존 DO 본문을 비우고 새 메타로 초기화한다.
+    const reset = await sessionStub(c.env, sessionId).fetch("https://session/init-private", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ shareId, shareEpoch, keyVersion }),
+    });
+    if (!reset.ok) {
+        return getBaseResponse({ success: false, status: 500, error: "session store reset failed" });
     }
     return getBaseResponse({
         success: true,

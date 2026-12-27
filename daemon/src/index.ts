@@ -2,7 +2,7 @@
 import { apiGet, discoverServer, type DiscoveredServer } from "./server";
 import { cloudGet } from "./cloud";
 import { hostInfo, readState, writeState, baseUrl, clearState } from "./device";
-import { clearE2eeStore } from "./e2eeStore";
+import { clearE2eeStore, removeSessionKey } from "./e2eeStore";
 import { createRecoveryRecord, validateRecoveryPassword, type RecoveryRecord } from "./e2ee";
 import {
     approveLinkRequest,
@@ -13,11 +13,15 @@ import {
     getRecoveryRecord,
     getRosterDocument,
     linkRequestSas,
+    listE2eeDevices,
     listOnlineOtherE2eeDevices,
     listPendingLinkRequests,
     privateShareRef,
     privateSharesOf,
     receiveApprovedLinkKeys,
+    recoverPrivateAccess,
+    removeE2eeDevice,
+    rotateAllPrivateSessions,
     saveRecoveryRecord,
     sharePrivateSession,
     waitForLinkRequest,
@@ -28,11 +32,23 @@ import { ensureServer, killOwned, type ManagedServer } from "./serve";
 import { syncSessions } from "./sessions";
 import { syncCatalog } from "./catalog";
 import { startSubscription, type BusEvent } from "./subscribe";
-import { downloadSession, linkSession, listShared, listShares, shareSession, syncShared, uploadSession } from "./rawsync";
+import {
+    downloadSession,
+    invalidateSharedCache,
+    linkSession,
+    listShared,
+    listShares,
+    removeSharedSession,
+    shareSession,
+    syncShared,
+    uploadSession,
+} from "./rawsync";
 import { queueNotice } from "./notice";
 import { queueRestartPrompt, shutdownPrompts } from "./appPrompt";
+import { pollLinkPrompts, shutdownLinkPrompts } from "./linkPrompt";
 import { checkboxPick, radioPick } from "./pick";
 import {
+    clearLocalSessionData,
     countAll,
     countNewer,
     findLocalDirByRemote,
@@ -611,6 +627,207 @@ async function onApprove(): Promise<void> {
     }
 }
 
+async function onDevices(): Promise<void> {
+    await ensureAuth();
+    const state = readState();
+    const devices = await listE2eeDevices();
+    if (devices.length === 0) {
+        console.log("No approved devices for Private sessions.");
+        return;
+    }
+    const labelOf = (device: (typeof devices)[number]): string => {
+        const self = device.deviceId === state?.deviceId ? " (this PC)" : "";
+        const seen =
+            typeof device.lastSeenAt === "number" ? ` · last seen ${ago(Date.now() - device.lastSeenAt)}` : "";
+        return `${device.label ?? device.deviceId.slice(0, 8)}${self} · active${seen}`;
+    };
+    if (!process.stdin.isTTY) {
+        for (const device of devices) {
+            console.log(labelOf(device));
+        }
+        return;
+    }
+    console.log("Approved devices:");
+    console.log("  ↑/↓ move · enter select · esc cancel");
+    const picked = await radioPick(devices.map(labelOf), 0);
+    if (picked === null) {
+        return;
+    }
+    const target = devices[picked];
+    const title = target.label ?? target.deviceId.slice(0, 8);
+    console.log(`\n${title}`);
+    if (target.deviceId === state?.deviceId) {
+        console.log("This PC cannot be removed from itself. Run `localagents devices` on another linked PC.");
+        return;
+    }
+    const menuPicked = await radioPick(["Remove device", "Back"], 1);
+    if (menuPicked !== 0) {
+        return;
+    }
+    const answer = await askTyped(
+        `Remove "${title}" from your Private sessions?\nIt will no longer receive new session keys or data. [y/N]: `,
+    );
+    if (!/^y(es)?$/i.test(answer.trim())) {
+        console.log("Canceled.");
+        return;
+    }
+    try {
+        const result = await removeE2eeDevice(target.deviceId);
+        console.log(`Removed ${title} (roster v${result.rosterVersion}).`);
+        console.log("Rotating Private session keys…");
+        const rotated = await rotateAllPrivateSessions();
+        console.log(`Rotated ${rotated} Private session${rotated === 1 ? "" : "s"}.`);
+    } catch (error) {
+        console.log(`Failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+}
+
+async function onRecover(): Promise<void> {
+    await ensureAuth();
+    const recovery = await getRecoveryRecord();
+    if (!recovery) {
+        console.log("No recovery key is configured for this account.");
+        return;
+    }
+    console.log("Recover Private sessions\n");
+    console.log("- Only Private sessions still shared on the server can be recovered.");
+    console.log("- Local-only, removed, or server-deleted sessions cannot be recovered.");
+    console.log("- Existing local data is never overwritten without asking.");
+    console.log("- Standard sessions are not recovered with the recovery password.\n");
+
+    let recovered = false;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+        let password: string;
+        try {
+            password = await askHidden("Recovery password (hidden): ");
+        } catch {
+            console.log("\nCanceled.");
+            return;
+        }
+        try {
+            const result = await recoverPrivateAccess(password);
+            console.log(
+                `Recovered access to ${result.keyCount} Private session${result.keyCount === 1 ? "" : "s"} (roster v${result.rosterVersion}).`,
+            );
+            recovered = true;
+            break;
+        } catch (error) {
+            console.log(`  Recovery failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+    }
+    if (!recovered) {
+        return;
+    }
+
+    const shares = privateSharesOf(await listShares());
+    if (shares.length === 0) {
+        console.log("No Private sessions are available to restore.");
+        return;
+    }
+    for (const share of shares) {
+        const title = await getPrivateShareTitle(share);
+        if (title) {
+            share.title = title;
+        }
+    }
+    const labelOf = (share: (typeof shares)[number]): string =>
+        `${share.title ?? share.sessionId.slice(0, 12)} · ${share.sessionId.slice(0, 12)}`;
+    if (!process.stdin.isTTY) {
+        for (const share of shares) {
+            console.log(labelOf(share));
+        }
+        return;
+    }
+    console.log("Choose the sessions to restore.");
+    console.log("  space = select · enter = confirm · ctrl+c = cancel");
+    const picked = await checkboxPick(shares.map(labelOf), []);
+    if (picked.length === 0) {
+        console.log("Nothing picked.");
+        return;
+    }
+
+    const restored: { title: string; id: string; directory: string; applied: number }[] = [];
+    const skipped: { title: string; id: string; reason: string }[] = [];
+    for (let index = 0; index < picked.length; index += 1) {
+        const share = shares[picked[index]];
+        const sessionId = share.sessionId;
+        const title = share.title ?? sessionId.slice(0, 12);
+        const position = picked.length > 1 ? `[${index + 1}/${picked.length}] ` : "";
+        console.log(`${position}${title}`);
+
+        const existing = sessionExists(sessionId);
+        let replace = false;
+        if (existing) {
+            const conflict = await radioPick(
+                ["Merge", "Replace local copy", "Skip this session"],
+                2,
+            );
+            if (conflict === null || conflict === 2) {
+                skipped.push({ title, id: sessionId, reason: "skipped" });
+                continue;
+            }
+            replace = conflict === 1;
+        }
+
+        const currentDir = readSessionState(sessionId)?.directory ?? null;
+        let directory: string | null = null;
+        if (process.stdin.isTTY) {
+            const choice = await chooseFolder(title, currentDir, `Pick a folder for ${title}`);
+            if (choice.kind === "skip") {
+                skipped.push({ title, id: sessionId, reason: "skipped" });
+                continue;
+            }
+            if (choice.kind === "defer") {
+                skipped.push({ title, id: sessionId, reason: "clone the project first, then run recover again" });
+                continue;
+            }
+            directory = choice.kind === "global" ? "/" : choice.directory;
+        } else if (currentDir && isDir(currentDir)) {
+            directory = currentDir;
+        } else {
+            skipped.push({ title, id: sessionId, reason: "no folder selected" });
+            continue;
+        }
+        if (replace) {
+            clearLocalSessionData(sessionId);
+        }
+        try {
+            const result = await downloadSession(
+                sessionId,
+                null,
+                1_000,
+                (done, total) => putCount(`${position}recovering ${sessionId.slice(0, 12)}`, done, total),
+                directory,
+                privateShareRef(share),
+            );
+            process.stdout.write("\n");
+            setSessionProject(sessionId, directory);
+            restored.push({ title, id: sessionId, directory, applied: result.applied });
+        } catch (error) {
+            process.stdout.write("\n");
+            const message = error instanceof Error ? error.message : String(error);
+            skipped.push({ title, id: sessionId, reason: message });
+        }
+    }
+
+    if (restored.length > 0) {
+        console.log(`Restored ${restored.length} session${restored.length === 1 ? "" : "s"}:`);
+        for (const item of restored) {
+            const where = item.directory === "/" ? "(global project)" : item.directory;
+            console.log(`  ${item.title} → ${where} (applied ${item.applied})`);
+        }
+    }
+    if (skipped.length > 0) {
+        console.log(`Skipped ${skipped.length} session${skipped.length === 1 ? "" : "s"}:`);
+        for (const item of skipped) {
+            console.log(`  ${item.title} (${item.reason})`);
+        }
+    }
+    console.log("");
+    console.log("This PC is now an approved device. Existing devices were not removed.");
+    console.log("If a device was lost, remove it from another linked PC with `localagents devices`.");
+}
+
 // 작업폴더 확정. 자동 매칭 → 새로/기존 → 선택기/clone/검증.
 async function resolveTabDir(remote: string | null, label: string): Promise<string | null> {
     if (remote) {
@@ -756,7 +973,7 @@ async function onStatus(): Promise<void> {
     }
 }
 
-async function onSessions(): Promise<void> {
+async function onDiagnosticSessions(): Promise<void> {
     const server = await ensureServer();
     const body = (await apiGet(server, "/session")) as { data?: SessionRow[] } | SessionRow[];
     const sessions = Array.isArray(body) ? body : (body.data ?? []);
@@ -764,6 +981,57 @@ async function onSessions(): Promise<void> {
         console.log(`${s.id}\t${s.title ?? s.outcome ?? "(untitled)"}`);
     }
     console.log(`total: ${sessions.length}`);
+}
+
+async function onManagedSessions(): Promise<void> {
+    await ensureAuth();
+    const shares = await listShares();
+    if (shares.length === 0) {
+        console.log("No shared sessions on the server.");
+        return;
+    }
+    for (const share of shares) {
+        if (share.encryptionMode === "private" && !share.title) {
+            const title = await getPrivateShareTitle(share);
+            if (title) {
+                share.title = title;
+            }
+        }
+    }
+    const labelOf = (share: (typeof shares)[number]): string => {
+        const badge = share.encryptionMode === "private" ? "[Private]" : "[Standard]";
+        return `${badge} ${share.title ?? share.sessionId.slice(0, 12)} · ${share.sessionId.slice(0, 12)}`;
+    };
+    if (!process.stdin.isTTY) {
+        for (const share of shares) {
+            console.log(labelOf(share));
+        }
+        return;
+    }
+    console.log("Shared sessions:");
+    console.log("  ↑/↓ move · enter select · esc cancel");
+    const picked = await radioPick(shares.map(labelOf), 0);
+    if (picked === null) {
+        return;
+    }
+    const share = shares[picked];
+    const title = share.title ?? share.sessionId.slice(0, 12);
+    console.log(`\n${title}`);
+    const menuPicked = await radioPick(["Remove from server", "Back"], 1);
+    if (menuPicked !== 0) {
+        return;
+    }
+    const answer = await askTyped(
+        `Remove "${title}" from the server?\nThe local session stays on this PC. [y/N]: `,
+    );
+    if (!/^y(es)?$/i.test(answer.trim())) {
+        console.log("Canceled.");
+        return;
+    }
+    await removeSharedSession(share.sessionId);
+    removeSessionKey(share.sessionId);
+    invalidateSharedCache();
+    console.log("Removed from the server. The local session stays on this PC.");
 }
 
 async function onLogin(): Promise<void> {
@@ -1040,6 +1308,7 @@ async function onRun(): Promise<void> {
     const stop = () => {
         stopping = true;
         shutdownPrompts();
+        shutdownLinkPrompts();
     };
     process.once("SIGINT", stop);
     process.once("SIGTERM", stop);
@@ -1112,8 +1381,13 @@ async function onRun(): Promise<void> {
         }
         if (event.kind === "command") {
             void pollCommands().catch(() => undefined);
+            return;
+        }
+        if (event.kind === "link-request" || event.kind === "link-resolved") {
+            void pollLinkPrompts().catch(() => undefined);
         }
     });
+    void pollLinkPrompts().catch(() => undefined);
     let fastTick = 0;
     while (!stopping) {
         const now = Date.now();
@@ -1157,6 +1431,7 @@ async function onRun(): Promise<void> {
                 console.error(`poll failed: ${err instanceof Error ? err.message : err}`);
             }
         }
+        void pollLinkPrompts().catch(() => undefined);
         // 공유 세션은 30초에 한 번 안전망으로 동기화한다 (WS 이벤트가 오면 즉시 앞당긴다).
         fastTick += 1;
         if (fastTick % 3 === 0) {
@@ -1170,6 +1445,7 @@ async function onRun(): Promise<void> {
     }
     stopSubscription();
     shutdownPrompts();
+    shutdownLinkPrompts();
     if (sharedSyncTimer) {
         clearTimeout(sharedSyncTimer);
     }
@@ -1223,6 +1499,9 @@ Commands:
   link        Link this PC to a shared session (download once, then auto-sync)
               link [sessionId] [--dir <path>]
   approve     Approve a pending PC link request
+  sessions    Manage shared sessions on the server (remove)
+  devices     Manage approved PCs for Private sessions
+  recover     Restore Private sessions with your recovery password
   uninstall   Remove the background service, files and saved state
 
 Options:
@@ -1253,7 +1532,7 @@ async function main(): Promise<void> {
         return;
     }
     const advanced = new Set([
-        "sessions",
+        "diag-sessions",
         "heartbeat",
         "sync",
         "fork",
@@ -1284,8 +1563,12 @@ async function main(): Promise<void> {
         }
     } else if (cmd === "whoami") {
         await onWhoami();
-    } else if (cmd === "sessions") {
-        await onSessions();
+    } else if (cmd === "sessions" || cmd === "diag-sessions") {
+        if (cmd === "sessions") {
+            await onManagedSessions();
+        } else {
+            await onDiagnosticSessions();
+        }
     } else if (cmd === "login") {
         await onLogin();
     } else if (cmd === "heartbeat") {
@@ -1315,6 +1598,10 @@ async function main(): Promise<void> {
         await onLink(kept[0], dir);
     } else if (cmd === "approve") {
         await onApprove();
+    } else if (cmd === "devices") {
+        await onDevices();
+    } else if (cmd === "recover") {
+        await onRecover();
     } else if (cmd === "run") {
         await onRun();
     } else if (cmd === "poll") {

@@ -50,6 +50,22 @@ export async function cloudPut(path: string, body: unknown): Promise<unknown> {
     return cloudWrite("PUT", path, body);
 }
 
+export async function cloudDelete(path: string): Promise<unknown> {
+    const res = await fetch(`${baseUrl()}${path}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${token()}` },
+        signal: AbortSignal.timeout(30000),
+    });
+    if (!res.ok) {
+        const text = await res.text();
+        if (res.status === 403) {
+            throw new BillingError(path);
+        }
+        throw new Error(`cloud rejected ${path}: ${res.status} ${text.slice(0, 200)}`);
+    }
+    return res.json().catch(() => ({}));
+}
+
 // 31일 트라이얼 종료. 재시도해도 소용없으니 안내 메시지로 끝낸다.
 export class BillingError extends Error {
     constructor(path: string) {

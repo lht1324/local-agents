@@ -235,6 +235,7 @@ CREATE TABLE IF NOT EXISTS session_key_envelopes (
     recipient_type TEXT NOT NULL,
     recipient_id TEXT NOT NULL,
     envelope TEXT NOT NULL,
+    sender_device_id TEXT,
     created_at INTEGER NOT NULL,
     PRIMARY KEY (session_id, share_id, share_epoch, key_version, recipient_type, recipient_id)
 );

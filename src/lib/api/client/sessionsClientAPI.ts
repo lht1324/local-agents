@@ -3,7 +3,7 @@ import { readBaseResponse } from "./readBaseResponse";
 
 export interface SessionRow {
     id: string;
-    title: string;
+    title: string | null;
     status: string;
     lastSyncAt: string | null;
     lastBodySyncAt: string | null;
@@ -12,6 +12,7 @@ export interface SessionRow {
     shared: boolean;
     hostLabel: string | null;
     linkedDeviceCount: number;
+    encryptionMode?: "standard" | "private";
 }
 
 export interface SessionListResult {

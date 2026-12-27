@@ -11,6 +11,7 @@ import {
     linkRequestSigningInput,
     loadEd25519PublicKey,
     loadX25519PublicKey,
+    openRecoveryRecord,
     rowAadBytes,
     signCanonical,
     toBase64Url,
@@ -22,6 +23,7 @@ import {
 } from "./e2ee";
 import { ensureDeviceSeed, getSessionKey, setSessionKey } from "./e2eeStore";
 import {
+    downloadSession,
     invalidateSharedCache,
     listShares,
     shareSession,
@@ -609,9 +611,10 @@ export async function receiveApprovedLinkKeys(request: LinkRequestRow): Promise<
             recipientType: "device",
         });
         const body = (await cloudGet(`/api/daemon/e2ee/envelopes?${qs.toString()}`)) as {
-            data?: { envelope?: string | null };
+            data?: { envelope?: string | null; senderDeviceId?: string | null };
         };
         const envelope = body.data?.envelope;
+        const senderDeviceId = body.data?.senderDeviceId ?? request.resolvedByDeviceId;
         if (!envelope) {
             throw new Error(`missing key envelope for ${sessionId.slice(0, 12)}`);
         }
@@ -623,7 +626,7 @@ export async function receiveApprovedLinkKeys(request: LinkRequestRow): Promise<
             keyVersion,
             recipientType: "device",
             recipientId: deviceId,
-            senderDeviceId: request.resolvedByDeviceId,
+            senderDeviceId,
         });
         const key = unwrapKey(keys.enc.privateKey, envelope, aad);
         setSessionKey(sessionId, { shareId, shareEpoch, keyVersion, key });
@@ -766,6 +769,275 @@ export async function approveLinkRequest(
         rosterVersion: body.data?.rosterVersion ?? roster.row.rosterVersion + 1,
         envelopedSessions: body.data?.envelopedSessions ?? envelopes.length,
     };
+}
+
+export async function removeE2eeDevice(targetDeviceId: string): Promise<{ rosterVersion: number }> {
+    const { userId, deviceId, keys } = ensureLocalIdentity();
+    if (targetDeviceId === deviceId) {
+        throw new Error("cannot remove this PC from itself");
+    }
+    const roster = await getRosterDocument();
+    if (!roster) {
+        throw new Error("no private roster exists");
+    }
+    const self = activeDeviceInRoster(roster.document, deviceId);
+    if (
+        !self ||
+        self.enc_pub !== keys.enc.publicKeyB64 ||
+        self.sign_pub !== keys.sign.publicKeyB64
+    ) {
+        throw new Error("this PC's device key is not active in the roster");
+    }
+    const target = activeDeviceInRoster(roster.document, targetDeviceId);
+    if (!target) {
+        throw new Error("device is not active");
+    }
+    const activeCount = roster.document.devices.filter((device) => device.status === "active").length;
+    if (activeCount <= 1) {
+        throw new Error("last active device cannot be removed; link or recover another device first");
+    }
+    const now = Date.now();
+    const unsigned: Omit<RosterDocument, "signature"> = {
+        ...unsignedRoster(roster.document),
+        roster_version: roster.row.rosterVersion + 1,
+        prev_hash: roster.row.documentHash,
+        devices: roster.document.devices.map((device) =>
+            device.device_id === targetDeviceId ? { ...device, status: "revoked" } : device,
+        ),
+        issued_at: now,
+        issued_by: { type: "device", id: deviceId },
+    };
+    const signed = signRoster(unsigned, keys.sign.privateKey);
+    const body = (await cloudPost(
+        `/api/daemon/e2ee/devices/${encodeURIComponent(targetDeviceId)}/remove`,
+        {
+            baseRosterVersion: roster.row.rosterVersion,
+            document: JSON.stringify(signed),
+            signerType: "device",
+            signerId: deviceId,
+        },
+    )) as { data?: { rosterVersion?: number } };
+    return { rosterVersion: body.data?.rosterVersion ?? roster.row.rosterVersion + 1 };
+}
+
+export async function recoverPrivateAccess(password: string): Promise<{ keyCount: number; rosterVersion: number }> {
+    const { userId, deviceId, keys } = ensureLocalIdentity();
+    const recovery = await getRecoveryRecord();
+    if (!recovery) {
+        throw new Error("no recovery key is configured for this account");
+    }
+    const opened = await openRecoveryRecord(userId, password, recovery);
+    const roster = await getRosterDocument();
+    if (!roster) {
+        throw new Error("no Private sessions exist on the server");
+    }
+    const privateShares = privateSharesOf(await listShares());
+    if (privateShares.length === 0) {
+        throw new Error("no Private sessions exist on the server");
+    }
+
+    const sessionKeys = new Map<string, { share: ShareInfo; key: Uint8Array }>();
+    for (const share of privateShares) {
+        const shareId = share.shareId ?? "";
+        const shareEpoch = share.shareEpoch ?? 1;
+        const keyVersion = share.keyVersion ?? 1;
+        const qs = new URLSearchParams({
+            sessionId: share.sessionId,
+            shareId,
+            shareEpoch: String(shareEpoch),
+            keyVersion: String(keyVersion),
+            recipientType: "recovery",
+        });
+        const body = (await cloudGet(`/api/daemon/e2ee/envelopes?${qs.toString()}`)) as {
+            data?: {
+                envelopes?: { recipientId: string; envelope: string; senderDeviceId?: string | null }[];
+            };
+        };
+        const envelopeRow = body.data?.envelopes?.find(
+            (row) => row.recipientId === recovery.recovery_key_id,
+        );
+        if (!envelopeRow) {
+            throw new Error(`missing recovery envelope for ${share.sessionId.slice(0, 12)}`);
+        }
+        if (!envelopeRow.senderDeviceId) {
+            throw new Error(`recovery envelope sender is missing for ${share.sessionId.slice(0, 12)}`);
+        }
+        const aad = envelopeAadBytes({
+            userId,
+            sessionId: share.sessionId,
+            shareId,
+            shareEpoch,
+            keyVersion,
+            recipientType: "recovery",
+            recipientId: recovery.recovery_key_id,
+            senderDeviceId: envelopeRow.senderDeviceId,
+        });
+        const key = unwrapKey(opened.recoveryKeys.enc.privateKey, envelopeRow.envelope, aad);
+        sessionKeys.set(share.sessionId, { share, key });
+    }
+
+    const now = Date.now();
+    const unsigned: Omit<RosterDocument, "signature"> = {
+        ...unsignedRoster(roster.document),
+        roster_version: roster.row.rosterVersion + 1,
+        prev_hash: roster.row.documentHash,
+        devices: [
+            ...roster.document.devices.filter((device) => device.device_id !== deviceId),
+            {
+                device_id: deviceId,
+                enc_pub: keys.enc.publicKeyB64,
+                sign_pub: keys.sign.publicKeyB64,
+                status: "active",
+                approved_at: now,
+            },
+        ],
+        issued_at: now,
+        issued_by: { type: "recovery", id: recovery.recovery_key_id },
+    };
+    const signed = signRoster(unsigned, opened.recoveryKeys.sign.privateKey);
+    const rosterBody = (await cloudPut("/api/daemon/e2ee/roster", {
+        baseRosterVersion: roster.row.rosterVersion,
+        document: JSON.stringify(signed),
+        signerType: "recovery",
+        signerId: recovery.recovery_key_id,
+    })) as { data?: { rosterVersion?: number } };
+    const rosterVersion = rosterBody.data?.rosterVersion ?? roster.row.rosterVersion + 1;
+
+    for (const [sessionId, entry] of sessionKeys) {
+        const shareId = entry.share.shareId ?? "";
+        const shareEpoch = entry.share.shareEpoch ?? 1;
+        const keyVersion = entry.share.keyVersion ?? 1;
+        const aad = envelopeAadBytes({
+            userId,
+            sessionId,
+            shareId,
+            shareEpoch,
+            keyVersion,
+            recipientType: "device",
+            recipientId: deviceId,
+            senderDeviceId: deviceId,
+        });
+        await cloudPut("/api/daemon/e2ee/envelopes", {
+            sessionId,
+            shareId,
+            shareEpoch,
+            keyVersion,
+            envelopes: [
+                {
+                    recipientType: "device",
+                    recipientId: deviceId,
+                    envelope: wrapKey(keys.enc.publicKey, entry.key, aad),
+                },
+            ],
+        });
+        setSessionKey(sessionId, { shareId, shareEpoch, keyVersion, key: entry.key });
+    }
+    invalidateSharedCache();
+    return { keyCount: sessionKeys.size, rosterVersion };
+}
+
+export async function rotateAllPrivateSessions(): Promise<number> {
+    const { userId, deviceId, keys } = ensureLocalIdentity();
+    const roster = await getRosterDocument();
+    if (!roster) {
+        throw new Error("no private roster exists");
+    }
+    const self = activeDeviceInRoster(roster.document, deviceId);
+    if (
+        !self ||
+        self.enc_pub !== keys.enc.publicKeyB64 ||
+        self.sign_pub !== keys.sign.publicKeyB64
+    ) {
+        throw new Error("this PC's device key is not active in the roster");
+    }
+    const recovery = await getRecoveryRecord();
+    if (!recovery) {
+        throw new Error("recovery key is missing; cannot rotate sessions");
+    }
+    const shares = privateSharesOf(await listShares());
+    let rotated = 0;
+    for (const share of shares) {
+        const sessionId = share.sessionId;
+        const shareId = share.shareId ?? "";
+        const oldEpoch = share.shareEpoch ?? 1;
+        const oldKeyVersion = share.keyVersion ?? 1;
+        const stored = getSessionKey(sessionId);
+        if (
+            !stored ||
+            stored.shareId !== shareId ||
+            stored.shareEpoch !== oldEpoch ||
+            stored.keyVersion !== oldKeyVersion
+        ) {
+            throw new Error(`missing local key for private session ${sessionId.slice(0, 12)}`);
+        }
+        // 회전 전에 현재 서버 스냅샷을 내려받아 로컬 변경과 합친다.
+        await downloadSession(sessionId, null, 1_000, undefined, undefined, privateShareRef(share));
+        const newEpoch = oldEpoch + 1;
+        const newKeyVersion = oldKeyVersion + 1;
+        const prepared = (await cloudPost(
+            `/api/daemon/e2ee/sessions/${encodeURIComponent(sessionId)}/rotate/prepare`,
+            { shareId, baseEpoch: oldEpoch },
+        )) as { data?: { shareEpoch?: number; keyVersion?: number } };
+        const epoch = prepared.data?.shareEpoch ?? newEpoch;
+        const keyVersion = prepared.data?.keyVersion ?? newKeyVersion;
+        const newKey = generateContentKey();
+        await cloudPost(
+            `/api/daemon/e2ee/sessions/${encodeURIComponent(sessionId)}/rotate/activate`,
+            { shareId, shareEpoch: epoch, keyVersion },
+        );
+        const envelopes: { recipientType: "device" | "recovery"; recipientId: string; envelope: string }[] = [];
+        for (const device of roster.document.devices) {
+            if (device.status !== "active") {
+                continue;
+            }
+            const aad = envelopeAadBytes({
+                userId,
+                sessionId,
+                shareId,
+                shareEpoch: epoch,
+                keyVersion,
+                recipientType: "device",
+                recipientId: device.device_id,
+                senderDeviceId: deviceId,
+            });
+            envelopes.push({
+                recipientType: "device",
+                recipientId: device.device_id,
+                envelope: wrapKey(loadX25519PublicKey(device.enc_pub), newKey, aad),
+            });
+        }
+        const recoveryAad = envelopeAadBytes({
+            userId,
+            sessionId,
+            shareId,
+            shareEpoch: epoch,
+            keyVersion,
+            recipientType: "recovery",
+            recipientId: recovery.recovery_key_id,
+            senderDeviceId: deviceId,
+        });
+        envelopes.push({
+            recipientType: "recovery",
+            recipientId: recovery.recovery_key_id,
+            envelope: wrapKey(loadX25519PublicKey(recovery.enc_pub), newKey, recoveryAad),
+        });
+        await cloudPut("/api/daemon/e2ee/envelopes", {
+            sessionId,
+            shareId,
+            shareEpoch: epoch,
+            keyVersion,
+            envelopes,
+        });
+        setSessionKey(sessionId, { shareId, shareEpoch: epoch, keyVersion, key: newKey });
+        await uploadSession(sessionId, true, undefined, undefined, {
+            ...privateShareRef(share),
+            shareEpoch: epoch,
+            keyVersion,
+        });
+        rotated += 1;
+    }
+    invalidateSharedCache();
+    return rotated;
 }
 
 export { parseRosterDocument };
