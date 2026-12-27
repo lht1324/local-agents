@@ -130,3 +130,56 @@ export async function askTyped(question: string): Promise<string> {
     }
     return ask(question);
 }
+
+// 화면에 입력을 표시하지 않는 프롬프트. 복구 비밀번호 입력에 쓴다.
+export async function askHidden(question: string): Promise<string> {
+    if (!process.stdin.isTTY) {
+        return "";
+    }
+    const stdin = process.stdin as NodeJS.ReadStream & {
+        isRaw?: boolean;
+        setRawMode?: (mode: boolean) => void;
+        setEncoding: (encoding: BufferEncoding) => void;
+    };
+    process.stdout.write(question);
+    return new Promise((resolve, reject) => {
+        let value = "";
+        const wasRaw = Boolean(stdin.isRaw);
+        const cleanup = (): void => {
+            stdin.off("data", onData);
+            if (stdin.setRawMode) {
+                stdin.setRawMode(wasRaw);
+            }
+            stdin.pause();
+        };
+        const onData = (chunk: string): void => {
+            for (const ch of chunk) {
+                if (ch === "\u0003") {
+                    cleanup();
+                    process.stdout.write("\n");
+                    reject(new Error("canceled"));
+                    return;
+                }
+                if (ch === "\r" || ch === "\n") {
+                    cleanup();
+                    process.stdout.write("\n");
+                    resolve(value);
+                    return;
+                }
+                if (ch === "\u007f" || ch === "\b") {
+                    value = [...value].slice(0, -1).join("");
+                    continue;
+                }
+                if (ch >= " ") {
+                    value += ch;
+                }
+            }
+        };
+        if (stdin.setRawMode) {
+            stdin.setRawMode(true);
+        }
+        stdin.setEncoding("utf8");
+        stdin.resume();
+        stdin.on("data", onData);
+    });
+}

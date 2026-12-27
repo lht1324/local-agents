@@ -1,6 +1,7 @@
 import {
     createCipheriv,
     createDecipheriv,
+    createHash,
     createPrivateKey,
     createPublicKey,
     diffieHellman,
@@ -339,6 +340,85 @@ export function generateSeed(): Uint8Array {
 
 export function generateContentKey(): Uint8Array {
     return new Uint8Array(randomBytes(KEY_BYTES));
+}
+
+export function x25519PublicRawFromPrivate(privateKey: KeyObject): Uint8Array {
+    const publicKey = createPublicKey(privateKey);
+    return rawSpkiPublicKey(publicKey, X25519_SPKI_PREFIX, "X25519");
+}
+
+export function ed25519PublicRawFromPrivate(privateKey: KeyObject): Uint8Array {
+    const publicKey = createPublicKey(privateKey);
+    return rawSpkiPublicKey(publicKey, ED25519_SPKI_PREFIX, "Ed25519");
+}
+
+const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+function base32Encode(bytes: Uint8Array): string {
+    let output = "";
+    let buffer = 0;
+    let bits = 0;
+    for (const byte of bytes) {
+        buffer = (buffer << 8) | byte;
+        bits += 8;
+        while (bits >= 5) {
+            bits -= 5;
+            output += BASE32_ALPHABET[(buffer >>> bits) & 31];
+        }
+    }
+    if (bits > 0) {
+        output += BASE32_ALPHABET[(buffer << (5 - bits)) & 31];
+    }
+    return output;
+}
+
+export interface LinkSasInput {
+    requestId: string;
+    userId: string;
+    deviceId: string;
+    encPub: string;
+    signPub: string;
+    ephemeralPub: string;
+    nonce: string;
+    baseRosterVersion: number;
+    createdAt: number;
+    expiresAt: number;
+}
+
+export function linkRequestSigningInput(input: Omit<LinkSasInput, "createdAt" | "expiresAt">): unknown {
+    return {
+        domain: "localagents/e2ee/link-request/v1",
+        request_id: input.requestId,
+        user_id: input.userId,
+        device_id: input.deviceId,
+        enc_pub: input.encPub,
+        sign_pub: input.signPub,
+        ephemeral_pub: input.ephemeralPub,
+        nonce: input.nonce,
+        base_roster_version: input.baseRosterVersion,
+    };
+}
+
+export function computeLinkSas(input: LinkSasInput): string {
+    const digest = createHash("sha256")
+        .update(
+            canonicalJson({
+                domain: "localagents/e2ee/link-request/v1",
+                request_id: input.requestId,
+                user_id: input.userId,
+                device_id: input.deviceId,
+                enc_pub: input.encPub,
+                sign_pub: input.signPub,
+                ephemeral_pub: input.ephemeralPub,
+                nonce: input.nonce,
+                base_roster_version: input.baseRosterVersion,
+                created_at: input.createdAt,
+                expires_at: input.expiresAt,
+            }),
+        )
+        .digest();
+    const code = base32Encode(new Uint8Array(digest.subarray(0, 10)));
+    return code.match(/.{1,4}/g)?.join(" ") ?? code;
 }
 
 export function rowAadBytes(input: RowAadInput): Uint8Array {

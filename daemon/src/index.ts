@@ -3,6 +3,25 @@ import { apiGet, discoverServer, type DiscoveredServer } from "./server";
 import { cloudGet } from "./cloud";
 import { hostInfo, readState, writeState, baseUrl, clearState } from "./device";
 import { clearE2eeStore } from "./e2eeStore";
+import { createRecoveryRecord, validateRecoveryPassword, type RecoveryRecord } from "./e2ee";
+import {
+    approveLinkRequest,
+    cancelLinkRequest,
+    createLinkRequest,
+    getMyDeviceKeyStatus,
+    getPrivateShareTitle,
+    getRecoveryRecord,
+    getRosterDocument,
+    linkRequestSas,
+    listOnlineOtherE2eeDevices,
+    listPendingLinkRequests,
+    privateShareRef,
+    privateSharesOf,
+    receiveApprovedLinkKeys,
+    saveRecoveryRecord,
+    sharePrivateSession,
+    waitForLinkRequest,
+} from "./e2eeOps";
 import { ensureService, installPlugin, installService, stopService, uninstallService } from "./service";
 import { forkAndRegister } from "./fork";
 import { ensureServer, killOwned, type ManagedServer } from "./serve";
@@ -25,7 +44,7 @@ import {
     setSessionProject,
     setTabDirectory,
 } from "./localdb";
-import { askTyped, isDir, pickDirectory } from "./sysdialog";
+import { askHidden, askTyped, isDir, pickDirectory } from "./sysdialog";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { readFileSync } from "node:fs";
@@ -177,15 +196,96 @@ async function pickLocalSession(server: DiscoveredServer, prompt: string): Promi
     return picked.length > 0 ? list[picked[0]].id : null;
 }
 
+async function setupRecoveryRecord(userId: string): Promise<RecoveryRecord | null> {
+    console.log("Set a recovery password");
+    console.log("You'll need this password if you lose all linked PCs. We can't reset it.\n");
+    for (;;) {
+        try {
+            const first = await askHidden("Recovery password (hidden, at least 10 characters): ");
+            try {
+                validateRecoveryPassword(first);
+            } catch (err) {
+                console.log(`  ${err instanceof Error ? err.message : String(err)}. Try again.`);
+                continue;
+            }
+            const second = await askHidden("Confirm recovery password (hidden): ");
+            if (first !== second) {
+                console.log("  Passwords do not match. Try again.");
+                continue;
+            }
+            const { record } = await createRecoveryRecord(userId, first);
+            await saveRecoveryRecord(record);
+            return record;
+        } catch (err) {
+            if (err instanceof Error && err.message === "canceled") {
+                console.log("\nCanceled.");
+                return null;
+            }
+            throw err;
+        }
+    }
+}
+
 // 이 세션을 공유 세션으로 등록하고, 이 기기를 연동한다. 최초 전체 업로드까지 수행.
 async function onShare(arg?: string): Promise<void> {
-    await ensureAuth();
+    const auth = await ensureAuth();
     const server = await ensureServer();
     const sessionId = arg && arg.length > 0 ? arg : await pickLocalSession(server, "Pick a session to share");
     if (!sessionId) {
         console.log("Nothing picked.");
         return;
     }
+    let mode: "standard" | "private" = "standard";
+    if (process.stdin.isTTY) {
+        console.log("How should this session be shared?");
+        const picked = await radioPick(
+            [
+                "Standard — Readable in the web inbox.",
+                "Private — Only linked PCs can read it. The web inbox shows a lock.",
+            ],
+            0,
+        );
+        if (picked === null) {
+            console.log("Nothing picked.");
+            return;
+        }
+        mode = picked === 1 ? "private" : "standard";
+    }
+
+    if (mode === "private") {
+        const roster = await getRosterDocument();
+        if (
+            roster &&
+            !roster.document.devices.some((device) => device.device_id === auth.deviceId && device.status === "active")
+        ) {
+            console.log("This PC isn't linked to the Private sessions yet.\n");
+            console.log("Turn on another PC that has shared or linked them, run");
+            console.log("`localagents link` on this PC, then share again.");
+            return;
+        }
+        let recovery = await getRecoveryRecord();
+        if (!recovery) {
+            recovery = await setupRecoveryRecord(auth.userId);
+            if (!recovery) {
+                console.log("Private sharing was canceled.");
+                return;
+            }
+        }
+        await sharePrivateSession(sessionId, recovery, (done, total) =>
+            putCount(`sharing ${sessionId.slice(0, 12)}`, done, total),
+        );
+        process.stdout.write("\n");
+        console.log("Encrypted and shared as Private.");
+        console.log("The web inbox shows a locked session.");
+        console.log("On another PC: localagents link\n");
+        console.log("To open it on another PC, keep another PC that has shared or");
+        console.log("linked the Private sessions online while approving it, or use");
+        console.log("your recovery password.");
+        const service = ensureService();
+        console.log(service.message);
+        return;
+    }
+
     await shareSession(sessionId);
     const uploaded = await uploadSession(sessionId, true, (done, total) =>
         putCount(`sharing ${sessionId.slice(0, 12)}`, done, total),
@@ -247,13 +347,87 @@ async function chooseFolder(title: string, startDir: string | null, prompt: stri
 // link는 기기당 한 번이다. 그래서 이 시점에 프로젝트 폴더를 항상 확정한다.
 async function onLink(arg?: string, dirArg?: string): Promise<void> {
     await ensureAuth();
-    const shares = await listShares();
+    let shares = await listShares();
     if (shares.length === 0) {
         console.log("no shared sessions. run `localagents share` on the other PC first.");
         return;
     }
-    const labelOf = (item: { sessionId: string; title: string | null }): string =>
-        item.title ?? item.sessionId.slice(0, 12);
+    let privateUnavailable = false;
+    const privateShares = privateSharesOf(shares);
+    if (privateShares.length > 0) {
+        let status: string | null = null;
+        try {
+            status = await getMyDeviceKeyStatus();
+        } catch (error) {
+            console.log(`Private sessions are unavailable: ${error instanceof Error ? error.message : String(error)}`);
+            privateUnavailable = true;
+        }
+        if (!privateUnavailable && status !== "active") {
+            let online: Awaited<ReturnType<typeof listOnlineOtherE2eeDevices>> = [];
+            try {
+                online = await listOnlineOtherE2eeDevices();
+            } catch {
+                online = [];
+            }
+            if (online.length === 0) {
+                console.log("No PC that has shared or linked the Private sessions is online.\n");
+                console.log("Standard sessions can still be linked.");
+                console.log("To link Private sessions, turn on another PC that has shared or");
+                console.log("linked them, then run `localagents link` again.");
+                privateUnavailable = true;
+            } else {
+                console.log("Waiting for approval on another PC...");
+                try {
+                    const request = await createLinkRequest();
+                    const sas = linkRequestSas(request);
+                    console.log(`\nVerify this code matches on one of your linked PCs:\n    ${sas}\n\nCtrl+C to cancel\n`);
+                    const onSigint = (): void => {
+                        void cancelLinkRequest(request.requestId).finally(() => process.exit(130));
+                    };
+                    process.once("SIGINT", onSigint);
+                    let resolved;
+                    try {
+                        resolved = await waitForLinkRequest(request);
+                    } finally {
+                        process.off("SIGINT", onSigint);
+                    }
+                    if (resolved.status === "approved") {
+                        const count = await receiveApprovedLinkKeys(resolved);
+                        for (const share of privateShares) {
+                            const title = await getPrivateShareTitle(share);
+                            if (title) {
+                                share.title = title;
+                            }
+                        }
+                        console.log(`\nLinked ${count} Private session${count === 1 ? "" : "s"} to this PC.`);
+                    } else if (resolved.status === "cancelled") {
+                        console.log("\nApproval was cancelled.");
+                        privateUnavailable = true;
+                    } else {
+                        console.log("\nApproval timed out. run `localagents link` again.");
+                        privateUnavailable = true;
+                    }
+                } catch (error) {
+                    console.log(`\nPrivate approval failed: ${error instanceof Error ? error.message : String(error)}`);
+                    privateUnavailable = true;
+                }
+            }
+        }
+    }
+    if (privateUnavailable) {
+        shares = shares.filter((share) => share.encryptionMode !== "private");
+        if (shares.length === 0) {
+            console.log("");
+            console.log("No PC that has shared or linked the Private sessions is online.\n");
+            console.log("Turn on another PC that has shared or linked them, then run:");
+            console.log("    localagents link\n");
+            console.log("If you no longer have another PC, use:");
+            console.log("    localagents recover");
+            return;
+        }
+    }
+    const labelOf = (item: { sessionId: string; title: string | null; encryptionMode?: string }): string =>
+        `${item.encryptionMode === "private" ? "[Private]" : "[Standard]"} ${item.title ?? item.sessionId.slice(0, 12)}`;
 
     let targets: string[] = [];
     if (arg && arg.length > 0) {
@@ -354,6 +528,7 @@ async function onLink(arg?: string, dirArg?: string): Promise<void> {
                 1_000,
                 (done, total) => putCount(`${position}linking ${sessionId.slice(0, 12)}`, done, total),
                 directory,
+                share.encryptionMode === "private" ? privateShareRef(share) : undefined,
             );
             process.stdout.write("\n");
             // 이미 이 PC에 있던 세션이어도 고른 폴더로 프로젝트를 다시 맞춘다.
@@ -390,6 +565,11 @@ async function onLink(arg?: string, dirArg?: string): Promise<void> {
             console.log(`    localagents link ${item.id}`);
         }
     }
+    if (privateUnavailable) {
+        console.log(`Private sessions weren't linked because no other linked PC was online.`);
+        console.log("Turn on a PC that has shared or linked them, then run:");
+        console.log("    localagents link");
+    }
     if (linked.length === 0) {
         console.log("nothing was linked.");
         return;
@@ -397,6 +577,38 @@ async function onLink(arg?: string, dirArg?: string): Promise<void> {
     const service = ensureService();
     console.log(service.message);
     console.log("open the session in OpenCode. if it is not listed, reopen the app.");
+}
+
+async function onApprove(): Promise<void> {
+    await ensureAuth();
+    const pending = await listPendingLinkRequests();
+    if (pending.length === 0) {
+        console.log("No pending PC link requests.");
+        return;
+    }
+    for (const request of pending) {
+        console.log("");
+        console.log("A new PC wants to access your Private sessions.");
+        console.log(`New PC: ${request.newDeviceId}`);
+        console.log("\nVerify this code matches on the new PC:");
+        console.log(`    ${linkRequestSas(request)}\n`);
+        console.log("↑/↓ move · enter select · esc cancel");
+        const picked = await radioPick(["Approve", "Cancel"], 1);
+        if (picked !== 0) {
+            console.log("Skipped.");
+            continue;
+        }
+        try {
+            const result = await approveLinkRequest(request);
+            console.log(
+                `Approved ${request.newDeviceId}. Shared ${result.envelopedSessions} Private session key${
+                    result.envelopedSessions === 1 ? "" : "s"
+                } (roster v${result.rosterVersion}).`,
+            );
+        } catch (error) {
+            console.log(`Failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+    }
 }
 
 // 작업폴더 확정. 자동 매칭 → 새로/기존 → 선택기/clone/검증.
@@ -1010,6 +1222,7 @@ Commands:
   share       Start sharing a session (upload once, then auto-sync)
   link        Link this PC to a shared session (download once, then auto-sync)
               link [sessionId] [--dir <path>]
+  approve     Approve a pending PC link request
   uninstall   Remove the background service, files and saved state
 
 Options:
@@ -1100,6 +1313,8 @@ async function main(): Promise<void> {
             kept.push(rest[i]);
         }
         await onLink(kept[0], dir);
+    } else if (cmd === "approve") {
+        await onApprove();
     } else if (cmd === "run") {
         await onRun();
     } else if (cmd === "poll") {
