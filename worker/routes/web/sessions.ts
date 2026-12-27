@@ -12,7 +12,7 @@ const ACTIVE_MS = 120_000;
 
 interface SessionListRow {
     id: string;
-    title: string;
+    title: string | null;
     status: string;
     lastSyncAt: number | null;
     lastBodySyncAt: number | null;
@@ -20,6 +20,7 @@ interface SessionListRow {
     hostLabel: string | null;
     shared: number;
     linkedDeviceCount: number;
+    encryptionMode: string;
 }
 
 // 목록: 내 세션 (소유는 user_id). 헤더·통계는 D1 레지스트리.
@@ -30,16 +31,19 @@ sessions.get("/", async (c) => {
         return getBaseResponse({ success: false, status: 403, error: "trial_ended" });
     }
     const rows = await d1All<SessionListRow>(
-        `SELECT m.id, m.title, m.status, m.last_sync_at AS lastSyncAt,
+        `SELECT m.id,
+                CASE WHEN s.encryption_mode = 'private' THEN NULL ELSE m.title END AS title,
+                m.status, m.last_sync_at AS lastSyncAt,
                 m.last_body_sync_at AS lastBodySyncAt, m.updated_at AS updatedAt,
                 d.label AS hostLabel,
                 1 AS shared,
                 (SELECT COUNT(*) FROM session_link l
-                 WHERE l.session_id = m.id AND l.user_id = m.user_id) AS linkedDeviceCount
+                 WHERE l.session_id = m.id AND l.user_id = m.user_id) AS linkedDeviceCount,
+                s.encryption_mode AS encryptionMode
          FROM sessions_meta m
          LEFT JOIN devices d ON d.id = m.device_id
          INNER JOIN session_share s ON s.session_id = m.id AND s.user_id = m.user_id
-         WHERE m.user_id = ? AND m.parent_id IS NULL
+         WHERE m.user_id = ? AND (m.parent_id IS NULL OR s.encryption_mode = 'private')
          ORDER BY m.last_body_sync_at DESC NULLS LAST, m.session_created_at DESC`,
         userId,
     );
@@ -54,12 +58,14 @@ sessions.get("/", async (c) => {
         data: {
             items: rows.map((r) => ({
                 ...r,
+                encryptionMode: r.encryptionMode === "private" ? "private" : "standard",
+                hostLabel: r.encryptionMode === "private" ? null : r.hostLabel,
                 shared: r.shared === 1,
                 linkedDeviceCount: Number(r.linkedDeviceCount ?? 0),
                 lastSyncAt: r.lastSyncAt ? new Date(r.lastSyncAt).toISOString() : null,
                 lastBodySyncAt: r.lastBodySyncAt ? new Date(r.lastBodySyncAt).toISOString() : null,
                 updatedAt: new Date(r.updatedAt).toISOString(),
-                live: r.lastBodySyncAt ? now - r.lastBodySyncAt < LIVE_MS : false,
+                live: r.encryptionMode === "private" ? false : (r.lastBodySyncAt ? now - r.lastBodySyncAt < LIVE_MS : false),
             })),
         },
     });
@@ -74,24 +80,8 @@ sessions.get("/:id", async (c) => {
         return getBaseResponse({ success: false, status: 403, error: "trial_ended" });
     }
 
-    const approvals = await d1All<{
-        id: string;
-        deviceId: string;
-        action: string;
-        resources: string;
-        message: string | null;
-    }>(
-        `SELECT a.id, a.device_id AS deviceId, a.action, a.resources, a.message
-         FROM pending_approvals a
-         INNER JOIN devices d ON d.id = a.device_id
-         WHERE a.session_id = ? AND a.user_id = ? AND a.status = 'open'
-         ORDER BY a.created_at DESC`,
-        id,
-        userId,
-    );
-
     const meta = await d1First<{
-        title: string;
+        title: string | null;
         status: string;
         deviceId: string;
         agent: string | null;
@@ -110,14 +100,17 @@ sessions.get("/:id", async (c) => {
         deviceLastSeenAt: number | null;
         deviceLabel: string | null;
         shared: number;
+        encryptionMode: string;
     }>(
-        `SELECT m.title, m.status, m.device_id AS deviceId, m.agent, m.model, m.cost,
+        `SELECT CASE WHEN s.encryption_mode = 'private' THEN NULL ELSE m.title END AS title,
+                m.status, m.device_id AS deviceId, m.agent, m.model, m.cost,
                 m.last_input AS lastInput, m.last_output AS lastOutput, m.last_reasoning AS lastReasoning,
                 m.last_cache_read AS lastCacheRead, m.last_cache_write AS lastCacheWrite,
                 m.msg_user AS msgUser, m.msg_assistant AS msgAssistant,
                 m.session_created_at AS sessionCreatedAt, m.last_sync_at AS lastSyncAt, m.parent_id AS parentId,
                 d.last_seen_at AS deviceLastSeenAt, d.label AS deviceLabel,
-                CASE WHEN s.session_id IS NULL THEN 0 ELSE 1 END AS shared
+                CASE WHEN s.session_id IS NULL THEN 0 ELSE 1 END AS shared,
+                COALESCE(s.encryption_mode, 'standard') AS encryptionMode
          FROM sessions_meta m
          LEFT JOIN devices d ON d.id = m.device_id
          LEFT JOIN session_share s ON s.session_id = m.id AND s.user_id = m.user_id
@@ -128,6 +121,25 @@ sessions.get("/:id", async (c) => {
     if (!meta) {
         return getBaseResponse({ success: false, status: 404, error: "session not found" });
     }
+    if (meta.encryptionMode === "private") {
+        return getBaseResponse({ success: false, status: 404, error: "session not found" });
+    }
+
+    const approvals = await d1All<{
+        id: string;
+        deviceId: string;
+        action: string;
+        resources: string;
+        message: string | null;
+    }>(
+        `SELECT a.id, a.device_id AS deviceId, a.action, a.resources, a.message
+         FROM pending_approvals a
+         INNER JOIN devices d ON d.id = a.device_id
+         WHERE a.session_id = ? AND a.user_id = ? AND a.status = 'open'
+         ORDER BY a.created_at DESC`,
+        id,
+        userId,
+    );
 
     const linkedRows = await d1All<{ deviceId: string; label: string; lastSeenAt: number | null }>(
         `SELECT l.device_id AS deviceId, d.label, d.last_seen_at AS lastSeenAt

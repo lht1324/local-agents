@@ -47,6 +47,44 @@ interface AppendBody {
     state?: unknown;
 }
 
+export interface PrivateMessageRow {
+    id: string;
+    timeCreated: number;
+    timeUpdated: number | null;
+    payload: string;
+    deviceId: string;
+}
+
+export interface PrivatePartRow {
+    messageId: string;
+    ordinal: number;
+    timeCreated: number;
+    timeUpdated: number | null;
+    payload: string;
+    deviceId: string;
+}
+
+export interface PrivateStateRow {
+    updatedAt: number;
+    payload: string;
+    deviceId: string;
+}
+
+interface PrivateAppendBody {
+    shareId?: unknown;
+    shareEpoch?: unknown;
+    keyVersion?: unknown;
+    messages?: unknown;
+    parts?: unknown;
+    state?: unknown;
+}
+
+interface PrivateMetaRow {
+    shareId: string;
+    shareEpoch: number;
+    keyVersion: number;
+}
+
 // 6컬럼 × 16행 = 96, 8컬럼 × 12행 = 96 (한도 100)
 const MSG_CHUNK = 16;
 const PART_CHUNK = 12;
@@ -89,6 +127,21 @@ export class SessionRoom implements DurableObject {
             }
             if (url.pathname === "/state") {
                 return json({ state: this.stateRow() });
+            }
+            if (url.pathname === "/init-private" && request.method === "POST") {
+                return await this.initPrivate(request);
+            }
+            if (url.pathname === "/clear" && request.method === "POST") {
+                return this.clearAll();
+            }
+            if (url.pathname === "/append-private" && request.method === "POST") {
+                return await this.appendPrivate(request);
+            }
+            if (url.pathname === "/list-private") {
+                return this.listPrivate(url);
+            }
+            if (url.pathname === "/watermark-private") {
+                return this.watermarkPrivate(url);
             }
             return json({ error: "not found" }, 404);
         } catch (error) {
@@ -138,6 +191,42 @@ export class SessionRoom implements DurableObject {
             id INTEGER PRIMARY KEY CHECK (id = 1),
             message_id TEXT,
             at INTEGER
+        )`);
+
+        // Private은 행 전체를 클라이언트 암호문 payload에 담는다.
+        // 서버는 upsert/정렬/커서용 필드만 평문으로 보관한다.
+        sql.exec(`CREATE TABLE IF NOT EXISTS private_meta (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            share_id TEXT NOT NULL,
+            share_epoch INTEGER NOT NULL,
+            key_version INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )`);
+        sql.exec(`CREATE TABLE IF NOT EXISTS private_message (
+            id TEXT PRIMARY KEY,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER,
+            payload TEXT NOT NULL,
+            device_id TEXT NOT NULL
+        )`);
+        sql.exec(`CREATE INDEX IF NOT EXISTS private_message_cursor_idx
+            ON private_message(time_created, id)`);
+        sql.exec(`CREATE TABLE IF NOT EXISTS private_part (
+            message_id TEXT NOT NULL,
+            ordinal INTEGER NOT NULL,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER,
+            payload TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            PRIMARY KEY (message_id, ordinal)
+        )`);
+        sql.exec(`CREATE INDEX IF NOT EXISTS private_part_message_idx
+            ON private_part(message_id)`);
+        sql.exec(`CREATE TABLE IF NOT EXISTS private_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            updated_at INTEGER NOT NULL,
+            payload TEXT NOT NULL,
+            device_id TEXT NOT NULL
         )`);
     }
 
@@ -415,6 +504,275 @@ export class SessionRoom implements DurableObject {
             parts.push(...fetched);
         }
         return json({ messages, parts });
+    }
+
+    private privateMeta(): PrivateMetaRow | null {
+        const row = this.ctx.storage.sql
+            .exec(
+                `SELECT share_id AS shareId, share_epoch AS shareEpoch, key_version AS keyVersion
+                 FROM private_meta WHERE id = 1`,
+            )
+            .toArray()[0] as unknown as PrivateMetaRow | undefined;
+        return row ?? null;
+    }
+
+    private async initPrivate(request: Request): Promise<Response> {
+        let body: { shareId?: unknown; shareEpoch?: unknown; keyVersion?: unknown };
+        try {
+            body = (await request.json()) as typeof body;
+        } catch {
+            return json({ error: "invalid json" }, 400);
+        }
+        const shareId = typeof body.shareId === "string" && body.shareId.length > 0 ? body.shareId : null;
+        const shareEpoch = typeof body.shareEpoch === "number" && Number.isInteger(body.shareEpoch) && body.shareEpoch >= 1
+            ? body.shareEpoch
+            : null;
+        const keyVersion = typeof body.keyVersion === "number" && Number.isInteger(body.keyVersion) && body.keyVersion >= 1
+            ? body.keyVersion
+            : null;
+        if (!shareId || shareEpoch === null || keyVersion === null) {
+            return json({ error: "shareId, shareEpoch and keyVersion are required" }, 400);
+        }
+        const sql = this.ctx.storage.sql;
+        sql.exec(`DELETE FROM private_message`);
+        sql.exec(`DELETE FROM private_part`);
+        sql.exec(`DELETE FROM private_state`);
+        sql.exec(`DELETE FROM private_meta`);
+        sql.exec(`DELETE FROM session_version`);
+        sql.exec(
+            `INSERT INTO private_meta (id, share_id, share_epoch, key_version, updated_at)
+             VALUES (1, ?, ?, ?, ?)`,
+            shareId,
+            shareEpoch,
+            keyVersion,
+            Date.now(),
+        );
+        return json({ shareId, shareEpoch, keyVersion });
+    }
+
+    private clearAll(): Response {
+        const sql = this.ctx.storage.sql;
+        for (const table of [
+            "session_message",
+            "session_part",
+            "session_state",
+            "session_version",
+            "private_message",
+            "private_part",
+            "private_state",
+            "private_meta",
+        ]) {
+            sql.exec(`DELETE FROM ${table}`);
+        }
+        return json({ cleared: true });
+    }
+
+    private async appendPrivate(request: Request): Promise<Response> {
+        let body: PrivateAppendBody;
+        try {
+            body = (await request.json()) as PrivateAppendBody;
+        } catch {
+            return json({ error: "invalid json" }, 400);
+        }
+        const shareId = typeof body.shareId === "string" ? body.shareId : "";
+        const shareEpoch = typeof body.shareEpoch === "number" ? body.shareEpoch : 0;
+        const keyVersion = typeof body.keyVersion === "number" ? body.keyVersion : 0;
+        const meta = this.privateMeta();
+        if (
+            !meta ||
+            meta.shareId !== shareId ||
+            meta.shareEpoch !== shareEpoch ||
+            meta.keyVersion !== keyVersion
+        ) {
+            return json({ error: "private share/epoch mismatch" }, 409);
+        }
+
+        const messages = (Array.isArray(body.messages) ? body.messages : []) as PrivateMessageRow[];
+        const parts = (Array.isArray(body.parts) ? body.parts : []) as PrivatePartRow[];
+        const state =
+            body.state && typeof body.state === "object" ? (body.state as PrivateStateRow) : null;
+        const sql = this.ctx.storage.sql;
+
+        for (let index = 0; index < messages.length; index += MSG_CHUNK) {
+            const chunk = messages.slice(index, index + MSG_CHUNK);
+            const values = chunk.map(() => "(?,?,?,?,?)").join(",");
+            const params = chunk.flatMap((row) => [
+                row.id,
+                row.timeCreated,
+                row.timeUpdated ?? null,
+                row.payload,
+                row.deviceId,
+            ]);
+            sql.exec(
+                `INSERT INTO private_message
+                    (id, time_created, time_updated, payload, device_id)
+                 VALUES ${values}
+                 ON CONFLICT(id) DO UPDATE SET
+                    time_created = excluded.time_created,
+                    time_updated = excluded.time_updated,
+                    payload = excluded.payload,
+                    device_id = private_message.device_id
+                 WHERE coalesce(excluded.time_updated, excluded.time_created)
+                    >= coalesce(private_message.time_updated, private_message.time_created)`,
+                ...params,
+            );
+        }
+
+        for (let index = 0; index < parts.length; index += PART_CHUNK) {
+            const chunk = parts.slice(index, index + PART_CHUNK);
+            const values = chunk.map(() => "(?,?,?,?,?,?)").join(",");
+            const params = chunk.flatMap((row) => [
+                row.messageId,
+                row.ordinal,
+                row.timeCreated,
+                row.timeUpdated ?? null,
+                row.payload,
+                row.deviceId,
+            ]);
+            sql.exec(
+                `INSERT INTO private_part
+                    (message_id, ordinal, time_created, time_updated, payload, device_id)
+                 VALUES ${values}
+                 ON CONFLICT(message_id, ordinal) DO UPDATE SET
+                    time_created = excluded.time_created,
+                    time_updated = excluded.time_updated,
+                    payload = excluded.payload,
+                    device_id = private_part.device_id
+                 WHERE coalesce(excluded.time_updated, excluded.time_created)
+                    >= coalesce(private_part.time_updated, private_part.time_created)`,
+                ...params,
+            );
+        }
+
+        if (state) {
+            sql.exec(
+                `INSERT INTO private_state (id, updated_at, payload, device_id)
+                 VALUES (1, ?, ?, ?)
+                 ON CONFLICT(id) DO UPDATE SET
+                    updated_at = excluded.updated_at,
+                    payload = excluded.payload
+                 WHERE excluded.updated_at >= private_state.updated_at`,
+                state.updatedAt,
+                state.payload,
+                state.deviceId,
+            );
+        }
+
+        const latest = sql
+            .exec(`SELECT id FROM private_message ORDER BY time_created DESC, id DESC LIMIT 1`)
+            .toArray()[0] as { id?: string } | undefined;
+        if (latest?.id) {
+            sql.exec(
+                `INSERT INTO session_version (id, message_id, at) VALUES (1, ?, ?)
+                 ON CONFLICT(id) DO UPDATE SET
+                    message_id = excluded.message_id,
+                    at = excluded.at`,
+                latest.id,
+                Date.now(),
+            );
+        }
+        sql.exec(`UPDATE private_meta SET updated_at = ? WHERE id = 1`, Date.now());
+
+        return json({ messages: messages.length, parts: parts.length });
+    }
+
+    private listPrivate(url: URL): Response {
+        const sinceTime = Number(url.searchParams.get("sinceTime") ?? 0);
+        const sinceId = url.searchParams.get("sinceId") ?? "";
+        const limit = Math.min(500, Math.max(1, Number(url.searchParams.get("limit") ?? 200)));
+        const hasCursor = sinceTime > 0 || sinceId.length > 0;
+        const where = hasCursor
+            ? "(time_created > ? OR (time_created = ? AND id > ?))"
+            : "1 = 1";
+        const params = hasCursor ? [sinceTime, sinceTime, sinceId] : [];
+        const sql = this.ctx.storage.sql;
+
+        const messages = sql
+            .exec(
+                `SELECT id, time_created AS timeCreated, time_updated AS timeUpdated,
+                        payload, device_id AS deviceId
+                 FROM private_message
+                 WHERE ${where}
+                 ORDER BY time_created ASC, id ASC
+                 LIMIT ?`,
+                ...params,
+                limit,
+            )
+            .toArray();
+        const parts = sql
+            .exec(
+                `SELECT message_id AS messageId, ordinal,
+                        time_created AS timeCreated, time_updated AS timeUpdated,
+                        payload, device_id AS deviceId
+                 FROM private_part
+                 WHERE message_id IN (
+                    SELECT id FROM private_message
+                    WHERE ${where}
+                    ORDER BY time_created ASC, id ASC
+                    LIMIT ?
+                 )
+                 ORDER BY message_id, ordinal`,
+                ...params,
+                limit,
+            )
+            .toArray();
+        const total = Number(
+            (sql.exec(`SELECT count(*) AS n FROM private_message`).toArray()[0] as { n?: number })
+                ?.n ?? 0,
+        );
+        const last = messages.at(-1) as { timeCreated?: number; id?: string } | undefined;
+        const state = sql
+            .exec(
+                `SELECT updated_at AS updatedAt, payload, device_id AS deviceId
+                 FROM private_state WHERE id = 1`,
+            )
+            .toArray()[0] ?? null;
+        return json({
+            messages,
+            parts,
+            state,
+            total,
+            hasMore: messages.length === limit,
+            nextCursor:
+                last && typeof last.timeCreated === "number" && typeof last.id === "string"
+                    ? { timeCreated: last.timeCreated, id: last.id }
+                    : null,
+        });
+    }
+
+    private watermarkPrivate(url: URL): Response {
+        const deviceId = url.searchParams.get("deviceId") ?? "";
+        if (!deviceId) {
+            return json({ watermark: null });
+        }
+        const sql = this.ctx.storage.sql;
+        const last = sql
+            .exec(
+                `SELECT time_created AS timeCreated, id
+                 FROM private_message
+                 WHERE device_id = ?
+                 ORDER BY time_created DESC, id DESC
+                 LIMIT 1`,
+                deviceId,
+            )
+            .toArray()[0] as { timeCreated?: number; id?: string } | undefined;
+        if (!last?.id || typeof last.timeCreated !== "number") {
+            return json({ watermark: null });
+        }
+        const updated = sql
+            .exec(
+                `SELECT max(coalesce(time_updated, time_created)) AS m
+                 FROM private_message WHERE device_id = ?`,
+                deviceId,
+            )
+            .toArray()[0] as { m?: number | null } | undefined;
+        return json({
+            watermark: {
+                timeCreated: last.timeCreated,
+                id: last.id,
+                timeUpdated: typeof updated?.m === "number" ? updated.m : last.timeCreated,
+            },
+        });
     }
 
     private version(): Response {

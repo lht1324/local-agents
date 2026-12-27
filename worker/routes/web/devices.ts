@@ -26,6 +26,28 @@ webDevices.delete("/", async (c) => {
     if (!row) {
         return getBaseResponse({ success: false, status: 404, error: "device not found" });
     }
+    const e2eeDevice = await d1First<{ n: number }>(
+        `SELECT 1 AS n FROM device_crypto_keys
+         WHERE user_id = ? AND device_id = ? AND status = 'active' AND revoked_at IS NULL
+         LIMIT 1`,
+        userId,
+        deviceId,
+    );
+    if (e2eeDevice) {
+        const privateShare = await d1First<{ n: number }>(
+            `SELECT 1 AS n FROM session_share
+             WHERE user_id = ? AND encryption_mode = 'private'
+             LIMIT 1`,
+            userId,
+        );
+        if (privateShare) {
+            return getBaseResponse({
+                success: false,
+                status: 409,
+                error: "private e2ee device must be removed with `localagents devices` on an approved PC",
+            });
+        }
+    }
     const now = Date.now();
     await d1Run(
         `UPDATE device_tokens SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL`,

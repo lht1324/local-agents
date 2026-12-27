@@ -22,16 +22,22 @@ messages.get("/", async (c) => {
     }
 
     // 소유 확인 + presence. 남의 세션 본문을 DO에서 읽지 않도록 먼저 막는다.
-    const meta = await d1First<{ lastSyncAt: number | null; deviceLastSeenAt: number | null }>(
-        `SELECT m.last_sync_at AS lastSyncAt, d.last_seen_at AS deviceLastSeenAt
+    const meta = await d1First<{
+        lastSyncAt: number | null;
+        deviceLastSeenAt: number | null;
+        encryptionMode: string | null;
+    }>(
+        `SELECT m.last_sync_at AS lastSyncAt, d.last_seen_at AS deviceLastSeenAt,
+                s.encryption_mode AS encryptionMode
          FROM sessions_meta m
          LEFT JOIN devices d ON d.id = m.device_id
+         LEFT JOIN session_share s ON s.session_id = m.id AND s.user_id = m.user_id
          WHERE m.id = ? AND m.user_id = ?
          LIMIT 1`,
         tabId,
         userId,
     );
-    if (!meta) {
+    if (!meta || meta.encryptionMode === "private") {
         return getBaseResponse({ success: false, status: 404, error: "session not found" });
     }
 

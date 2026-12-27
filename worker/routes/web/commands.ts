@@ -62,12 +62,16 @@ commandsRoute.post("/", async (c) => {
         tabId = null;
     }
     if (tabId) {
-        const owned = await d1First<{ id: string }>(
-            `SELECT id FROM sessions_meta WHERE id = ? AND user_id = ? LIMIT 1`,
+        const owned = await d1First<{ encryptionMode: string | null }>(
+            `SELECT s.encryption_mode AS encryptionMode
+             FROM sessions_meta m
+             LEFT JOIN session_share s ON s.session_id = m.id AND s.user_id = m.user_id
+             WHERE m.id = ? AND m.user_id = ?
+             LIMIT 1`,
             tabId,
             userId,
         );
-        if (!owned) {
+        if (!owned || owned.encryptionMode === "private") {
             return getBaseResponse({ success: false, status: 404, error: "session not found" });
         }
     }

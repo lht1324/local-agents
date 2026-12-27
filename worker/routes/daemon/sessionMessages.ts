@@ -1,7 +1,8 @@
 import { Hono } from "hono";
+import { randomUUID } from "node:crypto";
 import { checkBillingGate } from "../../../lib/billing";
 import { getD1 } from "../../../lib/d1/client";
-import type { AppEnv } from "../../../lib/env";
+import { isE2eeEnabled, type AppEnv } from "../../../lib/env";
 import type { DeviceVariables } from "../../middleware/device";
 import { notifyInBackground } from "../../notify";
 import { getBaseResponse } from "../../utils/getBaseResponse";
@@ -74,6 +75,45 @@ interface SessionListResponse {
     nextCursor: { timeCreated: number; id: string } | null;
 }
 
+interface ShareMeta {
+    encryptionMode: "standard" | "private";
+    shareId: string | null;
+    shareEpoch: number;
+    keyVersion: number;
+}
+
+interface PrivateMessageRow {
+    id: string;
+    timeCreated: number;
+    timeUpdated: number | null;
+    payload: string;
+    deviceId: string;
+}
+
+interface PrivatePartRow {
+    messageId: string;
+    ordinal: number;
+    timeCreated: number;
+    timeUpdated: number | null;
+    payload: string;
+    deviceId: string;
+}
+
+interface PrivateStateRow {
+    updatedAt: number;
+    payload: string;
+    deviceId: string;
+}
+
+interface PrivateListResponse {
+    messages: PrivateMessageRow[];
+    parts: PrivatePartRow[];
+    state: PrivateStateRow | null;
+    total: number;
+    hasMore: boolean;
+    nextCursor: { timeCreated: number; id: string } | null;
+}
+
 const daemonLog = new Hono<{ Bindings: AppEnv; Variables: DeviceVariables }>();
 
 function str(value: unknown): string | null {
@@ -120,6 +160,132 @@ async function isShared(userId: string, sessionId: string): Promise<boolean> {
     return row !== null;
 }
 
+async function getShareMeta(userId: string, sessionId: string): Promise<ShareMeta | null> {
+    const row = await d1First<{
+        encryptionMode: string;
+        shareId: string | null;
+        shareEpoch: number;
+        keyVersion: number;
+    }>(
+        `SELECT encryption_mode AS encryptionMode, share_id AS shareId,
+                share_epoch AS shareEpoch, key_version AS keyVersion
+         FROM session_share
+         WHERE user_id = ? AND session_id = ?
+         LIMIT 1`,
+        userId,
+        sessionId,
+    );
+    if (!row) {
+        return null;
+    }
+    return {
+        encryptionMode: row.encryptionMode === "private" ? "private" : "standard",
+        shareId: row.shareId ?? null,
+        shareEpoch: row.shareEpoch ?? 1,
+        keyVersion: row.keyVersion ?? 1,
+    };
+}
+
+async function isActiveE2eeDevice(userId: string, deviceId: string): Promise<boolean> {
+    const row = await d1First<{ n: number }>(
+        `SELECT 1 AS n FROM device_crypto_keys
+         WHERE user_id = ? AND device_id = ? AND status = 'active' AND revoked_at IS NULL
+         LIMIT 1`,
+        userId,
+        deviceId,
+    );
+    return row !== null;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+    return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
+}
+
+function parsePrivateMessages(value: unknown, deviceId: string): PrivateMessageRow[] | null {
+    if (value === undefined) {
+        return [];
+    }
+    if (!Array.isArray(value)) {
+        return null;
+    }
+    const rows: PrivateMessageRow[] = [];
+    for (const item of value) {
+        const raw = asRecord(item);
+        if (!raw) {
+            return null;
+        }
+        const id = str(raw.id);
+        const timeCreated = num(raw.timeCreated);
+        const payload = typeof raw.payload === "string" && raw.payload.length > 0 ? raw.payload : null;
+        if (!id || timeCreated === null || payload === null) {
+            return null;
+        }
+        rows.push({
+            id,
+            timeCreated,
+            timeUpdated: num(raw.timeUpdated),
+            payload,
+            deviceId,
+        });
+    }
+    return rows;
+}
+
+function parsePrivateParts(value: unknown, deviceId: string): PrivatePartRow[] | null {
+    if (value === undefined) {
+        return [];
+    }
+    if (!Array.isArray(value)) {
+        return null;
+    }
+    const rows: PrivatePartRow[] = [];
+    for (const item of value) {
+        const raw = asRecord(item);
+        if (!raw) {
+            return null;
+        }
+        const messageId = str(raw.messageId);
+        const ordinal = num(raw.ordinal);
+        const timeCreated = num(raw.timeCreated);
+        const payload = typeof raw.payload === "string" && raw.payload.length > 0 ? raw.payload : null;
+        if (
+            !messageId ||
+            ordinal === null ||
+            !Number.isInteger(ordinal) ||
+            ordinal < 0 ||
+            timeCreated === null ||
+            payload === null
+        ) {
+            return null;
+        }
+        rows.push({
+            messageId,
+            ordinal,
+            timeCreated,
+            timeUpdated: num(raw.timeUpdated),
+            payload,
+            deviceId,
+        });
+    }
+    return rows;
+}
+
+function parsePrivateState(value: unknown, deviceId: string): PrivateStateRow | null | undefined {
+    if (value === undefined || value === null) {
+        return undefined;
+    }
+    const raw = asRecord(value);
+    if (!raw) {
+        return null;
+    }
+    const updatedAt = num(raw.updatedAt);
+    const payload = typeof raw.payload === "string" && raw.payload.length > 0 ? raw.payload : null;
+    if (updatedAt === null || payload === null) {
+        return null;
+    }
+    return { updatedAt, payload, deviceId };
+}
+
 function sessionStub(env: AppEnv, sessionId: string): DurableObjectStub {
     return env.SESSION_ROOM.get(env.SESSION_ROOM.idFromName(`session:${sessionId}`));
 }
@@ -163,12 +329,17 @@ daemonLog.get("/watermark", async (c) => {
     if (!sessionId) {
         return getBaseResponse({ success: false, status: 400, error: "sessionId is required" });
     }
-    if (!(await isShared(userId, sessionId))) {
+    const share = await getShareMeta(userId, sessionId);
+    if (!share) {
         return getBaseResponse({ success: false, status: 404, error: "session is not shared" });
     }
+    if (share.encryptionMode === "private" && !isE2eeEnabled()) {
+        return getBaseResponse({ success: false, status: 404, error: "private sessions are not enabled" });
+    }
+    const path = share.encryptionMode === "private" ? "/watermark-private" : "/watermark";
     const data = await callSession<{
         watermark: { timeCreated: number; id: string; timeUpdated: number } | null;
-    }>(c.env, sessionId, `/watermark?deviceId=${encodeURIComponent(deviceId)}`);
+    }>(c.env, sessionId, `${path}?deviceId=${encodeURIComponent(deviceId)}`);
     return getBaseResponse({ success: true, status: 200, data: data?.watermark ?? null });
 });
 
@@ -180,7 +351,15 @@ daemonLog.post("/", async (c) => {
     if (!gate.allowed) {
         return getBaseResponse({ success: false, status: 403, error: "trial_ended" });
     }
-    let body: { sessionId?: unknown; messages?: unknown; parts?: unknown; state?: unknown };
+    let body: {
+        sessionId?: unknown;
+        messages?: unknown;
+        parts?: unknown;
+        state?: unknown;
+        shareId?: unknown;
+        shareEpoch?: unknown;
+        keyVersion?: unknown;
+    };
     try {
         body = (await c.req.json()) as typeof body;
     } catch {
@@ -190,8 +369,119 @@ daemonLog.post("/", async (c) => {
     if (!sessionId) {
         return getBaseResponse({ success: false, status: 400, error: "sessionId is required" });
     }
-    if (!(await isShared(userId, sessionId))) {
+    const share = await getShareMeta(userId, sessionId);
+    if (!share) {
         return getBaseResponse({ success: false, status: 404, error: "session is not shared" });
+    }
+
+    if (share.encryptionMode === "private") {
+        if (!isE2eeEnabled()) {
+            return getBaseResponse({ success: false, status: 404, error: "private sessions are not enabled" });
+        }
+        const shareId = str(body.shareId);
+        const shareEpoch = num(body.shareEpoch);
+        const keyVersion = num(body.keyVersion);
+        if (!shareId || shareEpoch === null || keyVersion === null) {
+            return getBaseResponse({
+                success: false,
+                status: 400,
+                error: "shareId, shareEpoch and keyVersion are required",
+            });
+        }
+        if (
+            shareId !== share.shareId ||
+            shareEpoch !== share.shareEpoch ||
+            keyVersion !== share.keyVersion
+        ) {
+            return getBaseResponse({ success: false, status: 409, error: "private share/epoch mismatch" });
+        }
+        const privateMessages = parsePrivateMessages(body.messages, deviceId);
+        const privateParts = parsePrivateParts(body.parts, deviceId);
+        const privateState = parsePrivateState(body.state, deviceId);
+        if (!privateMessages || !privateParts || privateState === null) {
+            return getBaseResponse({ success: false, status: 400, error: "invalid private payload rows" });
+        }
+        const response = await sessionStub(c.env, sessionId).fetch("https://session/append-private", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+                shareId,
+                shareEpoch,
+                keyVersion,
+                messages: privateMessages,
+                parts: privateParts,
+                state: privateState ?? null,
+            }),
+        });
+        if (!response.ok) {
+            const bodyError = (await response.json().catch(() => null)) as { error?: string } | null;
+            return getBaseResponse({
+                success: false,
+                status: response.status,
+                error: bodyError?.error ?? "session store failed",
+            });
+        }
+
+        const now = Date.now();
+        await d1Run(
+            `UPDATE session_share SET updated_at = ? WHERE user_id = ? AND session_id = ?`,
+            now,
+            userId,
+            sessionId,
+        );
+        // Private은 제목·통계를 저장하지 않는다. 목록 정렬용 최소 행만 유지한다.
+        await d1Run(
+            `INSERT INTO sessions_meta
+                (id, user_id, device_id, provider, title, status, last_body_sync_at, updated_at)
+             VALUES (?, ?, ?, 'opencode', '', 'unknown', ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+                last_body_sync_at = excluded.last_body_sync_at,
+                updated_at = excluded.updated_at`,
+            sessionId,
+            userId,
+            deviceId,
+            now,
+            now,
+        );
+
+        let lastId: string | null = null;
+        let lastAt = 0;
+        if (privateMessages.length > 0) {
+            const newest = privateMessages.reduce(
+                (acc, row) => (row.timeCreated >= acc.timeCreated ? row : acc),
+                privateMessages[0],
+            );
+            lastId = newest.id;
+            lastAt = newest.timeCreated;
+            await d1Run(
+                `INSERT INTO device_cursor
+                    (user_id, device_id, session_id, share_id, up_time_created, up_message_id, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(user_id, device_id, session_id) DO UPDATE SET
+                    share_id = excluded.share_id,
+                    up_time_created = excluded.up_time_created,
+                    up_message_id = excluded.up_message_id,
+                    updated_at = excluded.updated_at`,
+                userId,
+                deviceId,
+                sessionId,
+                share.shareId,
+                lastAt,
+                lastId,
+                now,
+            );
+            notifyInBackground(c.executionCtx, userId, {
+                kind: "log",
+                tabId: sessionId,
+                id: lastId,
+                from: deviceId,
+            });
+        }
+        return getBaseResponse({
+            success: true,
+            status: 200,
+            data: { messages: privateMessages.length, parts: privateParts.length },
+        });
     }
 
     const messages = (Array.isArray(body.messages) ? body.messages : []) as RawMessage[];
@@ -388,7 +678,8 @@ daemonLog.get("/", async (c) => {
     if (!sessionId) {
         return getBaseResponse({ success: false, status: 400, error: "sessionId is required" });
     }
-    if (!(await isShared(userId, sessionId))) {
+    const share = await getShareMeta(userId, sessionId);
+    if (!share) {
         return getBaseResponse({ success: false, status: 404, error: "session is not shared" });
     }
     const sinceTime = Number(c.req.query("sinceTime") ?? 0);
@@ -402,6 +693,56 @@ daemonLog.get("/", async (c) => {
         qs.set("sinceTime", String(sinceTime));
         qs.set("sinceId", sinceId);
     }
+
+    if (share.encryptionMode === "private") {
+        if (!isE2eeEnabled()) {
+            return getBaseResponse({ success: false, status: 404, error: "private sessions are not enabled" });
+        }
+        const data = await callSession<PrivateListResponse>(
+            c.env,
+            sessionId,
+            `/list-private?${qs.toString()}`,
+        );
+        if (!data) {
+            return getBaseResponse({ success: false, status: 500, error: "session store failed" });
+        }
+        const last = data.messages[data.messages.length - 1];
+        if (last) {
+            await d1Run(
+                `INSERT INTO device_cursor
+                    (user_id, device_id, session_id, share_id, down_time_created, down_message_id, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(user_id, device_id, session_id) DO UPDATE SET
+                    share_id = excluded.share_id,
+                    down_time_created = excluded.down_time_created,
+                    down_message_id = excluded.down_message_id,
+                    updated_at = excluded.updated_at`,
+                userId,
+                deviceId,
+                sessionId,
+                share.shareId,
+                last.timeCreated,
+                last.id,
+                Date.now(),
+            );
+        }
+        return getBaseResponse({
+            success: true,
+            status: 200,
+            data: {
+                shareId: share.shareId,
+                shareEpoch: share.shareEpoch,
+                keyVersion: share.keyVersion,
+                messages: data.messages,
+                parts: data.parts,
+                state: data.state,
+                hasMore: data.hasMore,
+                total: isFull ? data.total : null,
+                nextCursor: data.nextCursor,
+            },
+        });
+    }
+
     const data = await callSession<SessionListResponse>(c.env, sessionId, `/list?${qs.toString()}`);
     if (!data) {
         return getBaseResponse({ success: false, status: 500, error: "session store failed" });
@@ -493,7 +834,7 @@ daemonLog.get("/", async (c) => {
 daemonLog.post("/share", async (c) => {
     const userId = c.get("userId");
     const deviceId = c.get("deviceId");
-    let body: { sessionId?: unknown };
+    let body: { sessionId?: unknown; mode?: unknown; shareId?: unknown };
     try {
         body = (await c.req.json()) as typeof body;
     } catch {
@@ -503,6 +844,115 @@ daemonLog.post("/share", async (c) => {
     if (!sessionId) {
         return getBaseResponse({ success: false, status: 400, error: "sessionId is required" });
     }
+    const rawMode = body.mode ?? "standard";
+    if (rawMode !== "standard" && rawMode !== "private") {
+        return getBaseResponse({ success: false, status: 400, error: "invalid share mode" });
+    }
+    const mode: "standard" | "private" = rawMode;
+    const existing = await getShareMeta(userId, sessionId);
+    if (existing && existing.encryptionMode !== mode) {
+        return getBaseResponse({
+            success: false,
+            status: 409,
+            error: "session share mode cannot be changed; remove it first",
+        });
+    }
+
+    if (mode === "private") {
+        if (!isE2eeEnabled()) {
+            return getBaseResponse({ success: false, status: 404, error: "private sessions are not enabled" });
+        }
+        if (existing) {
+            return getBaseResponse({ success: false, status: 409, error: "session is already shared" });
+        }
+        if (!(await isActiveE2eeDevice(userId, deviceId))) {
+            return getBaseResponse({ success: false, status: 403, error: "device is not approved for private sessions" });
+        }
+        const shareId = str(body.shareId) ?? randomUUID();
+        const duplicate = await d1First<{ sessionId: string }>(
+            `SELECT session_id AS sessionId FROM session_share WHERE share_id = ? LIMIT 1`,
+            shareId,
+        );
+        if (duplicate) {
+            return getBaseResponse({ success: false, status: 409, error: "shareId is already in use" });
+        }
+        const now = Date.now();
+        await d1Run(
+            `INSERT INTO session_share
+                (session_id, user_id, encryption_mode, share_id, crypto_version, share_epoch,
+                 key_version, rotation_state, created_at, updated_at)
+             VALUES (?, ?, 'private', ?, 1, 1, 1, 'active', ?, ?)`,
+            sessionId,
+            userId,
+            shareId,
+            now,
+            now,
+        );
+        await d1Run(
+            `INSERT INTO session_link (user_id, session_id, device_id, linked_at) VALUES (?, ?, ?, ?)
+             ON CONFLICT(user_id, session_id, device_id) DO UPDATE SET linked_at = excluded.linked_at`,
+            userId,
+            sessionId,
+            deviceId,
+            now,
+        );
+        await d1Run(
+            `INSERT INTO sessions_meta
+                (id, user_id, device_id, provider, title, status, last_body_sync_at, updated_at)
+             VALUES (?, ?, ?, 'opencode', '', 'unknown', NULL, ?)
+             ON CONFLICT(id) DO UPDATE SET
+                user_id = excluded.user_id,
+                device_id = excluded.device_id,
+                provider = 'opencode',
+                title = '',
+                status = 'unknown',
+                agent = NULL,
+                model = NULL,
+                cost = NULL,
+                last_input = NULL,
+                last_output = NULL,
+                last_reasoning = NULL,
+                last_cache_read = NULL,
+                last_cache_write = NULL,
+                msg_user = NULL,
+                msg_assistant = NULL,
+                parent_id = NULL,
+                updated_at = excluded.updated_at`,
+            sessionId,
+            userId,
+            deviceId,
+            now,
+        );
+        const initialized = await callSession<{ shareId: string }>(
+            c.env,
+            sessionId,
+            "/init-private",
+            {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ shareId, shareEpoch: 1, keyVersion: 1 }),
+            },
+        );
+        if (!initialized) {
+            await d1Run("DELETE FROM session_link WHERE user_id = ? AND session_id = ?", userId, sessionId);
+            await d1Run("DELETE FROM session_share WHERE user_id = ? AND session_id = ?", userId, sessionId);
+            await d1Run("DELETE FROM sessions_meta WHERE user_id = ? AND id = ?", userId, sessionId);
+            return getBaseResponse({ success: false, status: 500, error: "session store failed" });
+        }
+        return getBaseResponse({
+            success: true,
+            status: 200,
+            data: {
+                sessionId,
+                shared: true,
+                encryptionMode: "private",
+                shareId,
+                shareEpoch: 1,
+                keyVersion: 1,
+            },
+        });
+    }
+
     const now = Date.now();
     await d1Run(
         `INSERT INTO session_share (session_id, user_id, created_at) VALUES (?, ?, ?)
@@ -533,19 +983,35 @@ daemonLog.post("/share", async (c) => {
         sessionId,
         now,
     );
-    return getBaseResponse({ success: true, status: 200, data: { sessionId, shared: true } });
+    return getBaseResponse({
+        success: true,
+        status: 200,
+        data: { sessionId, shared: true, encryptionMode: "standard" },
+    });
 });
 
-// 공유 해제. 연동도 함께 지운다 (자동 동기화 중지).
+// 공유 해제. DO 본문과 D1 메타·봉투·epoch·연동을 함께 지운다.
 daemonLog.delete("/share", async (c) => {
     const userId = c.get("userId");
     const sessionId = c.req.query("sessionId");
     if (!sessionId) {
         return getBaseResponse({ success: false, status: 400, error: "sessionId is required" });
     }
+    const share = await getShareMeta(userId, sessionId);
+    if (share) {
+        await callSession<{ cleared: boolean }>(c.env, sessionId, "/clear", { method: "POST" });
+    }
+    await d1Run(
+        "DELETE FROM session_key_envelopes WHERE user_id = ? AND session_id = ?",
+        userId,
+        sessionId,
+    );
+    await d1Run("DELETE FROM session_epochs WHERE user_id = ? AND session_id = ?", userId, sessionId);
     await d1Run("DELETE FROM session_link WHERE user_id = ? AND session_id = ?", userId, sessionId);
     await d1Run("DELETE FROM session_share WHERE user_id = ? AND session_id = ?", userId, sessionId);
     await d1Run("DELETE FROM device_cursor WHERE user_id = ? AND session_id = ?", userId, sessionId);
+    await d1Run("DELETE FROM sessions_meta WHERE user_id = ? AND id = ?", userId, sessionId);
+    await d1Run("DELETE FROM pending_approvals WHERE user_id = ? AND session_id = ?", userId, sessionId);
     return getBaseResponse({ success: true, status: 200, data: { sessionId, shared: false } });
 });
 
@@ -563,8 +1029,17 @@ daemonLog.post("/link", async (c) => {
     if (!sessionId) {
         return getBaseResponse({ success: false, status: 400, error: "sessionId is required" });
     }
-    if (!(await isShared(userId, sessionId))) {
+    const share = await getShareMeta(userId, sessionId);
+    if (!share) {
         return getBaseResponse({ success: false, status: 404, error: "session is not shared" });
+    }
+    if (share.encryptionMode === "private") {
+        if (!isE2eeEnabled()) {
+            return getBaseResponse({ success: false, status: 404, error: "private sessions are not enabled" });
+        }
+        if (!(await isActiveE2eeDevice(userId, deviceId))) {
+            return getBaseResponse({ success: false, status: 403, error: "device is not approved for private sessions" });
+        }
     }
     await d1Run(
         `INSERT INTO session_link (user_id, session_id, device_id, linked_at) VALUES (?, ?, ?, ?)
@@ -601,8 +1076,16 @@ daemonLog.get("/shares", async (c) => {
         sharedAt: number;
         title: string | null;
         updatedAt: number | null;
+        encryptionMode: string;
+        shareId: string | null;
+        shareEpoch: number;
+        keyVersion: number;
     }>(
-        `SELECT s.session_id AS sessionId, s.created_at AS sharedAt, m.title AS title, m.updated_at AS updatedAt
+        `SELECT s.session_id AS sessionId, s.created_at AS sharedAt,
+                CASE WHEN s.encryption_mode = 'private' THEN NULL ELSE m.title END AS title,
+                m.updated_at AS updatedAt,
+                s.encryption_mode AS encryptionMode, s.share_id AS shareId,
+                s.share_epoch AS shareEpoch, s.key_version AS keyVersion
          FROM session_share s
          LEFT JOIN sessions_meta m ON m.id = s.session_id
          WHERE s.user_id = ?`,
@@ -617,6 +1100,10 @@ daemonLog.get("/shares", async (c) => {
                 title: row.title,
                 sharedAt: iso(row.sharedAt) ?? new Date(0).toISOString(),
                 updatedAt: iso(row.updatedAt),
+                encryptionMode: row.encryptionMode === "private" ? "private" : "standard",
+                shareId: row.shareId ?? null,
+                shareEpoch: row.shareEpoch ?? 1,
+                keyVersion: row.keyVersion ?? 1,
             })),
         },
     });
@@ -632,12 +1119,20 @@ daemonLog.get("/shared", async (c) => {
         title: string | null;
         parentId: string | null;
         updatedAt: number | null;
+        encryptionMode: string;
+        shareId: string | null;
+        shareEpoch: number;
+        keyVersion: number;
         downTimeCreated: number | null;
         downMessageId: string | null;
         upTimeCreated: number | null;
     }>(
         `SELECT l.session_id AS sessionId, l.linked_at AS linkedAt,
-                m.title AS title, m.parent_id AS parentId, m.updated_at AS updatedAt,
+                CASE WHEN s.encryption_mode = 'private' THEN NULL ELSE m.title END AS title,
+                CASE WHEN s.encryption_mode = 'private' THEN NULL ELSE m.parent_id END AS parentId,
+                m.updated_at AS updatedAt,
+                s.encryption_mode AS encryptionMode, s.share_id AS shareId,
+                s.share_epoch AS shareEpoch, s.key_version AS keyVersion,
                 c.down_time_created AS downTimeCreated, c.down_message_id AS downMessageId,
                 c.up_time_created AS upTimeCreated
          FROM session_link l
@@ -661,6 +1156,10 @@ daemonLog.get("/shared", async (c) => {
                 linkedAt: iso(row.linkedAt) ?? new Date(0).toISOString(),
                 updatedAt: iso(row.updatedAt),
                 deletedAt: null,
+                encryptionMode: row.encryptionMode === "private" ? "private" : "standard",
+                shareId: row.shareId ?? null,
+                shareEpoch: row.shareEpoch ?? 1,
+                keyVersion: row.keyVersion ?? 1,
                 downCursor:
                     row.downTimeCreated && row.downMessageId
                         ? { timeCreated: row.downTimeCreated, id: row.downMessageId }

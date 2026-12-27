@@ -23,6 +23,8 @@ export interface AppEnv {
     SESSION_ROOM: DurableObjectNamespace;
     /** 세션 본문 암호화 마스터 키(64 hex). Worker secret으로만 둔다. */
     SESSION_DATA_KEY: string;
+    /** Private Session E2EE 기능 플래그. "true" 또는 "1"일 때만 새 경로를 연다. */
+    E2EE_ENABLED?: string;
 }
 
 let bound: AppEnv | null = null;
@@ -49,4 +51,9 @@ export function requireEnv<K extends keyof AppEnv>(key: K): string {
 export function optionalEnv<K extends keyof AppEnv>(key: K): string {
     const value = getServerEnv()[key];
     return typeof value === "string" ? value : "";
+}
+
+export function isE2eeEnabled(): boolean {
+    const value = getServerEnv().E2EE_ENABLED;
+    return value === "true" || value === "1";
 }

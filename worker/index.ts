@@ -20,6 +20,7 @@ import daemonHeartbeat from "./routes/daemon/heartbeat";
 import daemonSync from "./routes/daemon/sync";
 import daemonWs from "./routes/daemon/ws";
 import daemonSessionMessages from "./routes/daemon/sessionMessages";
+import daemonE2ee from "./routes/daemon/e2ee";
 import { requireDevice } from "./middleware/device";
 import { requireSession, type AuthVariables } from "./middleware/auth";
 import { bodyLimit } from "./middleware/bodyLimit";
@@ -78,6 +79,8 @@ app.route("/api/daemon/heartbeat", daemonHeartbeat);
 app.route("/api/daemon/sync", daemonSync);
 // raw 동기화 — 원본 행(session_message)을 그대로 주고받는다.
 app.route("/api/daemon/session-messages", daemonSessionMessages);
+// E2EE 기기/로스터/링크/복구/봉투/회전. 기능 플래그 뒤에 있다.
+app.route("/api/daemon/e2ee", daemonE2ee);
 // 데몬 구독(WebSocket). 알림 버스 — 데이터가 아니라 신호만 중계한다.
 app.route("/api/daemon/ws", daemonWs);
 

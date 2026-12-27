@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { checkBillingGate } from "../../../lib/billing";
-import { d1Run } from "../../../lib/d1/client";
+import { d1All, d1Run } from "../../../lib/d1/client";
 import type { AppEnv } from "../../../lib/env";
 import type { DeviceVariables } from "../../middleware/device";
 import { getBaseResponse } from "../../utils/getBaseResponse";
@@ -76,8 +76,41 @@ daemonSync.post("/", async (c) => {
     const sessions = Array.isArray(body.sessions) ? (body.sessions as SyncSession[]) : [];
     let reported = 0;
 
+    const privateRows = await d1All<{ sessionId: string }>(
+        `SELECT session_id AS sessionId FROM session_share
+         WHERE user_id = ? AND encryption_mode = 'private'`,
+        userId,
+    );
+    const privateSessions = new Set(privateRows.map((row) => row.sessionId));
+
     for (const s of sessions) {
         if (typeof s.id !== "string") {
+            continue;
+        }
+        if (privateSessions.has(s.id)) {
+            // Private 세션은 제목·통계·부모 관계를 서버에 저장하지 않는다.
+            await d1Run(
+                `INSERT INTO sessions_meta
+                    (id, user_id, device_id, provider, title, status, last_sync_at, updated_at)
+                 VALUES (?, ?, ?, 'opencode', '', 'unknown', ?, ?)
+                 ON CONFLICT(id) DO UPDATE SET
+                    last_sync_at = excluded.last_sync_at,
+                    updated_at = excluded.updated_at`,
+                s.id,
+                userId,
+                deviceId,
+                now,
+                now,
+            );
+            await d1Run(
+                `INSERT INTO session_locations (tab_id, device_id, last_seen_at)
+                 VALUES (?, ?, ?)
+                 ON CONFLICT(tab_id, device_id) DO UPDATE SET last_seen_at = excluded.last_seen_at`,
+                s.id,
+                deviceId,
+                now,
+            );
+            reported += 1;
             continue;
         }
         const detail = asRecord(s);
@@ -155,7 +188,9 @@ daemonSync.post("/", async (c) => {
     if (body.approvals !== undefined) {
         const seen = approvals.filter(
             (a): a is SyncApproval & { id: string; sessionID: string } =>
-                typeof a.id === "string" && typeof a.sessionID === "string",
+                typeof a.id === "string" &&
+                typeof a.sessionID === "string" &&
+                !privateSessions.has(a.sessionID),
         );
         // 먼저 이 기기의 open 승인을 모두 닫고, 로컬에 아직 있는 것만 다시 연다.
         // 예전 구현의 "seen에 없는 것만 resolved"와 결과가 같으면서 IN 목록 제한을 피한다.
