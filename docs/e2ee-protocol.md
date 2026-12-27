@@ -1,13 +1,13 @@
 # Private Session E2EE 프로토콜 초안
 
-2026-12-25 작성, 2026-12-27 기기·세션 관리, TUI, 기본값 수정. 구현 전 합의용 초안이다. 주요 결정은 14절에 정리했고, 남은 미세 구현 항목은 구현 중 확정한다.
+2026-12-25 작성, 2026-12-28 Private 동기화·DO 스키마·D1/API 구체화. 구현 전 합의용 초안이다. 주요 결정은 14절에 정리했고, 남은 미세 구현 항목은 구현 중 확정한다.
 
 ## 1. 목적과 범위
 
 - `Private` 세션은 클라이언트에서만 내용을 암호화한다. 서버는 내용 키 `K_s`와 평문 내용을 모른다.
 - `Standard` 세션은 기존 서버 AES-GCM 방식을 유지한다. 서버가 읽을 수 있다.
 - 모드는 세션마다 하나이고 공유 후 바꿀 수 없다. 바꾸려면 `sessions`에서 서버 공유본을 `remove`하고 새 모드로 다시 `share`한다.
-- 웹 인박스에는 공유한 세션만 보인다. `Private` 세션은 잠금 표시와 최소 메타데이터만 보여주고, 상세 진입과 명령·승인 처리를 막는다.
+- 웹 인박스에는 공유한 세션만 보인다. `Private` 세션은 동일한 잠금 아이템으로 표시하고, 클릭을 막거나 “웹에서는 볼 수 없다”는 모달을 띄운다. 상세 진입과 명령·승인 처리는 막는다.
 - 명령의 책임을 분리한다.
   - `share`: 로컬 세션을 서버 공유본으로 올린다.
   - `link`: 새 PC를 승인된 키 보유 기기로 등록하고 공유 세션을 내려받아 로컬 폴더에 연결한다.
@@ -319,15 +319,141 @@ Turn on another PC that has shared or linked them, run
 `localagents link` on this PC, then share again.
 ```
 
-### 행 암호화와 동기화 원칙
+### Private 동기화와 DO 저장 스키마
+
+`Standard`는 기존 `session_message`, `session_part`, `session_state`를 그대로 쓴다. `Private`은 SessionRoom DO에 별도 테이블을 둔다. 서버는 어떤 `Private` 필드 내용도 해석하지 않는다.
+
+- `private_meta`: 단일 행(`id = 1`), `share_id`, `share_epoch`, `key_version`, `updated_at`
+- `private_message`: `id TEXT PRIMARY KEY`, `time_created INTEGER NOT NULL`, `time_updated INTEGER`, `device_id TEXT NOT NULL`, `payload TEXT NOT NULL`
+- `private_part`: `message_id TEXT NOT NULL`, `ordinal INTEGER NOT NULL`, `time_created INTEGER NOT NULL`, `time_updated INTEGER`, `device_id TEXT NOT NULL`, `payload TEXT NOT NULL`, PK(`message_id`, `ordinal`)
+- `private_state`: 단일 행(`id = 1`), `updated_at INTEGER NOT NULL`, `device_id TEXT NOT NULL`, `payload TEXT NOT NULL`
+- `session_version`: 기존 테이블을 그대로 공유한다. 버전 게이트·폴링 구조도 동일하다.
+
+평문으로 남기는 값과 이유:
+
+- `id`, `message_id`, `ordinal`: upsert와 파트 연결 키. 내용을 담지 않는 불투명 ID로 취급한다.
+- `time_created`, `time_updated`, `updated_at`: 커서·정렬·newest-wins 충돌 비교.
+- `device_id`: 기기별 업로드 워터마크와 자기 기기 쓰기 알림 제외.
+- `share_id`, `share_epoch`, `key_version`: 이 공유본·이 세대에 대한 쓰기인지 검증.
+
+행 전체를 하나의 암호문으로 묶는다. `type`이나 `call_id`를 평문으로 두지 않는다.
+
+- message payload 평문(canonical JSON): `{ "type": "...", "data": "..." }`
+- part payload 평문(canonical JSON): `{ "type": "...", "callId": "..." | null, "data": "..." }`
+- state payload 평문(canonical JSON): `{ "title": ..., "directory": ..., "agent": ..., "model": ..., "revert": ..., "parentId": ..., "provider": ... }`
+- 저장되는 `payload`는 4절 내용 암호문 형식(`v`, `alg`, `flags`, `iv`, `ct`)의 문자열이다.
+
+AAD에는 다음을 묶는다.
+
+- 도메인 문자열 `localagents/e2ee/row/v1`
+- `user_id`, `session_id`, `share_id`, `share_epoch`, `key_version`
+- 행 종류(`message`, `part`, `state`)
+- message와 part는 각각 `id` 또는 `message_id`+`ordinal`
+
+쓰기 규칙:
+
+- message/part upsert는 Standard와 같은 newest-wins 조건(`coalesce(time_updated, time_created)`)을 쓴다. 서버는 payload를 파싱하지 않는다.
+- state는 `updatedAt`이 기존 값 이상일 때만 갱신하고, payload는 보지 않는다.
+- 업로드의 `share_id`/`share_epoch`/`key_version`이 `private_meta`와 다르면 409로 거부한다.
+- `remove` 또는 재공유 시 `private_meta`와 Private 테이블을 비우고 새 `share_id`로 초기화한다. 새 공유본의 epoch는 1부터 시작한다.
+- `session_version`은 append 때마다 갱신하고, `remove`/재공유 시 비우거나 새 시각으로 초기화해 다른 기기의 버전 게이트가 새 공유본을 감지하게 한다.
+
+### Private 업로드·다운로드 형식
+
+기존 `/api/daemon/session-messages` 경로를 모드로 분기한다. 서버는 `session_share.encryption_mode`를 먼저 확인한다.
+
+Private 업로드 본문:
+
+```json
+{
+  "sessionId": "...",
+  "shareId": "uuid",
+  "shareEpoch": 1,
+  "keyVersion": 1,
+  "messages": [
+    {
+      "id": "...",
+      "timeCreated": 0,
+      "timeUpdated": null,
+      "deviceId": "...",
+      "payload": "암호문"
+    }
+  ],
+  "parts": [
+    {
+      "messageId": "...",
+      "ordinal": 0,
+      "timeCreated": 0,
+      "timeUpdated": null,
+      "deviceId": "...",
+      "payload": "암호문"
+    }
+  ],
+  "state": {
+    "updatedAt": 0,
+    "deviceId": "...",
+    "payload": "암호문"
+  }
+}
+```
+
+- 서버는 payload를 해석하지 않고 DO에 저장만 한다.
+- 업로드 후 `device_cursor`의 업로드 커서와 `session_share`의 활동 시각만 갱신한다. `sessions_meta`의 제목·통계 등 민감 필드는 쓰지 않는다.
+- WebSocket 알림은 기존처럼 `kind: "log"`, `tabId`, `from`, 불투명 행 포인터만 보낸다. 서버는 `idle`이나 턴 종료를 모른다.
+
+Private 다운로드 응답:
+
+```json
+{
+  "shareId": "uuid",
+  "shareEpoch": 1,
+  "keyVersion": 1,
+  "messages": [
+    {
+      "id": "...",
+      "timeCreated": 0,
+      "timeUpdated": null,
+      "deviceId": "...",
+      "payload": "암호문"
+    }
+  ],
+  "parts": [
+    {
+      "messageId": "...",
+      "ordinal": 0,
+      "timeCreated": 0,
+      "timeUpdated": null,
+      "deviceId": "...",
+      "payload": "암호문"
+    }
+  ],
+  "state": {
+    "updatedAt": 0,
+    "deviceId": "...",
+    "payload": "암호문"
+  },
+  "hasMore": false,
+  "total": 0,
+  "nextCursor": null
+}
+```
+
+- 데몬은 응답의 `shareId`/epoch/version을 확인하고 로컬 보유 키로만 복호화한다. 복호화 실패 행은 로컬을 덮어쓰지 않고 다음 동기화에 맡긴다.
+- `/shared` 항목에 `encryptionMode`, `shareId`, `shareEpoch`, `keyVersion`을 추가한다.
+- `/shares` 항목에도 `encryptionMode`, `shareId`를 추가한다. Private 항목의 `title`은 null이고, 승인으로 `K_s`를 얻은 뒤 데몬이 state payload를 복호화해 제목을 표시한다.
+- `device_cursor`는 `share_id`를 함께 저장한다. 응답의 `shareId`가 다르면 데몬은 기존 커서·버전 캐시를 버리고 전체 다운로드를 시작한다.
+- 데몬의 repair·재시도·페이지 상한 구조는 유지한다. 행 내용만 클라이언트에서 암복호화한다.
+
+### 메타데이터와 웹 표시
 
 - 서버는 `Private` 세션의 제목, 본문, 파트, 도구 결과, 명령, 승인, 모델, 토큰/비용, 프로젝트 경로를 평문으로 저장하지 않는다.
-- 기존 행/파트/상태 업로드, 커서, 버전 게이트, repair 구조는 그대로 쓴다. 내용 필드만 `K_s`로 암호화하고, 서버는 암호문을 해석하지 않고 저장·버전 증가·전달만 한다.
-- 행 단위 동기화·충돌 해결에 필요한 최소 식별자(`row_key`, 행 종류, ordinal 등)만 평문으로 두고, 필드 내용은 모두 암호문으로 둔다. 가능하면 행 종류·ordinal도 암호문 내부에 두고 서버에는 불투명 ID와 정렬·버전 정보만 둔다. 정확한 컬럼은 DO 저장 스키마 확정 시 정한다.
-- Private에서는 `sessions_meta`에 실제 제목을 저장하지 않는다. 서버의 웹 목록은 `encryption_mode=private`를 보고 잠금 항목과 최소 표시(예: “Private session”, 수정 시각)만 만든다.
-- 서버는 Private의 `idle` 여부를 알 수 없다. 데몬이 기존처럼 내려받아 복호화한 뒤 로컬에서 턴 종료를 판단하고 알림을 띄운다. 서버는 일반 업데이트 이벤트만 보낸다.
-- `commands`, `pending_approvals`의 `Private` 관련 payload·message·resources도 암호화한다. 웹 API는 Private 세션에 명령 생성·승인 처리를 거부한다.
-- 웹 목록의 Private 항목은 클릭 자체를 막는다. `/sessions/[sessionId]`로 직접 들어와도 Private이면 없는 세션 처리하거나 `/sessions`로 리다이렉트한다.
+- `sessions_meta`의 Private 행에는 실제 제목을 쓰지 않는다. API 응답에서는 `title`을 null로 내리고, 모드·수정 시각만 잠금 아이템 표시에 쓴다. `agent`, `model`, `cost`, 토큰 수, `parent_id` 등도 Private에서는 쓰지 않는다.
+- `/api/daemon/sync`는 Private 세션의 민감한 헤더·통계 필드를 저장하지 않는다. Private `share`를 시작할 때 해당 `sessions_meta` 행은 최소 메타데이터로 초기화하고, `remove`는 그 행을 삭제한다.
+- Private 세션에는 웹 명령·승인을 생성하지 않는다. `/api/daemon/sync`도 Private 세션의 `pending_approvals`를 저장하지 않고, 웹 명령·승인 API는 Private 세션에 대해 거부한다.
+- 웹 `sessions` 목록은 모든 Private 공유 세션을 동일한 **Private 잠금 아이템**으로 보여준다. 제목은 없고 잠금 아이콘·“Private session”·수정 시각 정도만 표시한다.
+- Private 아이템은 클릭 자체를 막거나, 클릭 시 “Private sessions can't be viewed in the web inbox.” 같은 모달을 띄운다. UI 구현 시 둘 중 하나를 택한다.
+- `/sessions/[sessionId]`로 직접 들어와도 Private이면 없는 세션 처리하거나 `/sessions`로 리다이렉트한다. 상세·메시지·명령·승인 API는 Private 세션의 내용을 반환하지 않는다.
+- 서버는 Private의 `idle` 여부를 알 수 없다. 데몬이 기존처럼 내려받아 복호화한 뒤 로컬에서 턴 종료를 판단하고 알림을 띄운다.
 
 ## 7. `link`와 기기 승인
 
@@ -566,7 +692,7 @@ The local session stays on this PC. [y/N]
 
 ## 11. 서버에 남는 메타데이터
 
-서버가 `Private`에서도 알아야 하는 최소 항목 초안이다.
+서버가 `Private`에서도 알아야 하는 최소 항목이다.
 
 | 항목 | 평문 저장 | 이유·노출 |
 | --- | --- | --- |
@@ -578,45 +704,106 @@ The local session stays on this PC. [y/N]
 | 회전/공유 상태 | 예 | 동시성 제어 |
 | 생성·수정·마지막 활동 시각 | 예 | 정렬·동기화. 활동 시간대 노출 |
 | 행 버전/커서, 행 수, 암호문 바이트 길이 | 예 | 동기화·저장. 대화량·활동량 노출 |
-| 행 ID, 행 종류, ordinal | 최소화 | 서버 upsert·충돌 처리에 필요한 범위만. 가능한 한 암호문 내부로 |
+| 행 ID, part ordinal, 작성 기기 ID | 예 | 서버 upsert·파트 연결·기기별 워터마크. 작성 기기 단위 활동 노출 |
+| 행 테이블 구분(`message`/`part`/`state`) | 예 | DO 테이블 분리. 메시지 종류(`user`/`assistant`/`idle` 등)는 암호문 안 |
 | 기기 공개키·로스터·서명 | 예 | 공개 정보 |
 | 복구 공개키·KDF 파라미터·암호화된 `R_seed` | 예 | 복구에 필요. 비밀번호 없이는 `R_seed` 복호화 불가 |
 | 키 봉투 | 예 | 불투명 암호문 |
-| 제목, 본문, 파트, 도구 결과 | 아니오 | 암호문. `sessions_meta`에도 실제 제목 저장 안 함 |
-| 명령, 승인 내용 | 아니오 | 암호문. 웹에서 처리 불가 |
-| 모델, 비용, 토큰 수, 프로젝트 경로 | 아니오 | 암호문 |
+| 메시지·파트 `type`, `call_id`, 본문, 도구 결과 | 아니오 | 행 payload 암호문 안 |
+| 제목, 프로젝트 경로, 모델, 비용, 토큰 수 | 아니오 | state/행 payload 암호문 안. `sessions_meta`에도 실제 값 저장 안 함 |
+| 명령, 승인 내용 | 아니오 | v1 Private은 웹 명령·승인 미지원. 저장하지 않음 |
 | `Standard` 세션 내용 | 기존과 동일 | 서버가 읽을 수 있음 |
 
-- 웹 목록은 Private 항목을 잠금 UI와 최소 표시(예: “Private session”, 수정 시각)로 통일한다.
-- 웹 상세는 Private 항목을 클릭할 수 없게 막고, 직접 URL 진입도 없는 세션 처리 또는 `/sessions` 리다이렉트로 막는다.
+- 기존에 Private 공유 세션은 없다. 지금 도입하는 구조이므로 과거 Private 평문 정리·마이그레이션은 없다.
+- Private으로 공유되는 시점에 `sessions_meta` 행은 최소 메타데이터로 초기화한다. Standard → `remove` → Private 재공유도 `remove`가 기존 `sessions_meta`와 연동 정보를 삭제하므로 평문이 남지 않는다.
+- 웹 목록은 Private 항목을 동일한 잠금 아이템과 최소 표시(예: “Private session”, 수정 시각)로 통일한다.
+- 웹 아이템은 클릭을 막거나, 클릭 시 Private 세션은 웹에서 볼 수 없다는 모달을 띄운다. 직접 URL 진입은 없는 세션 처리 또는 `/sessions` 리다이렉트로 막는다.
 - IP, 인증 로그, 요청 시각, 요금제 정보는 기존 서비스 운영상 별도로 남을 수 있으며 이 문서의 암호화 범위가 아니다.
 
-## 12. 서버 저장소·API 초안
+## 12. 서버 저장소·API 설계
 
-정확한 테이블·라우트 이름은 구현 시 기존 Drizzle/D1/DO 구조에 맞춘다. 논리적 필요 단위는 다음과 같다.
+정확한 라우트 이름은 구현 시 기존 Hono/D1/DO 구조에 맞춘다. 새 E2EE 경로와 UI는 feature flag 뒤에 두고, 기존 Standard 공유·동기화·웹 목록은 flag와 무관하게 유지한다.
 
 ### D1 레지스트리
 
-- `device_crypto_keys`: `device_id`, `user_id`, `enc_pub`, `sign_pub`, `status(pending|active|revoked)`, `created_at`, `approved_at`, `revoked_at`
-- `device_link_requests`: `request_id`, `user_id`, `new_device_id`, 공개키·임시 키·nonce, 서명된 요청, `base_roster_version`, `status(pending|approved|cancelled|expired)`, `expires_at`, `created_at`, `resolved_at`, `resolved_by_device_id`
-- `device_rosters`: `user_id`, `roster_version`, `prev_hash`, `document`, `document_hash`, `signer_type`, `signer_id`, `created_at`
-- `recovery_keys`: `recovery_key_id`, `user_id`, 공개키 2개, KDF 파라미터, salt, wrap nonce/ciphertext, `status(active|retired)`, `created_at`, `retired_at`
-- `session_epochs`: `session_id`, `share_id`, `share_epoch`, `key_version`, `status(staging|active|retired)`, `base_epoch`, `manifest_hash`, 서명된 epoch 문서, `created_at`, `activated_at`
-- `session_key_envelopes`: `session_id`, `share_id`, `share_epoch`, `key_version`, `recipient_type(device|recovery)`, `recipient_id`, 봉투 본문, `created_at`
-- `session_share` 확장: `share_id`, `encryption_mode`, `crypto_version`, `share_epoch`, `key_version`, 회전 상태
+- `device_crypto_keys`
+  - `device_id`, `user_id`, `enc_pub`, `sign_pub`, `status(pending|active|revoked)`, `created_at`, `approved_at`, `revoked_at`
+  - `device_id` 기준 1행. `login`만으로 활성 행의 공개키를 덮어쓰지 못하고, 기존 활성 키가 있으면 `pending` 키로만 등록한다.
+- `device_link_requests`
+  - `request_id`, `user_id`, `new_device_id`, `enc_pub`, `sign_pub`, `ephemeral_pub`, `nonce`, `base_roster_version`, `signed_request`, `status(pending|approved|cancelled|expired)`, `expires_at`, `created_at`, `resolved_at`, `resolved_by_device_id`
+  - 인덱스: `(user_id, status, expires_at)`. TTL 5분, 대기 요청 수·생성 빈도 제한.
+- `device_rosters`
+  - PK `(user_id, roster_version)`, `prev_hash`, `document`, `document_hash`, `signer_type`, `signer_id`, `created_at`
+  - 서버는 `roster_version` CAS 저장만 수행하고, 클라이언트가 서명 사슬과 `prev_hash`를 검증한다.
+- `recovery_keys`
+  - `recovery_key_id`, `user_id`, `enc_pub`, `sign_pub`, `kdf_params`, `salt`, `wrap_nonce`, `wrap_ciphertext`, `status(active|retired)`, `created_at`, `retired_at`
+  - 비밀번호·`R_seed` 평문은 저장하지 않는다.
+- `session_epochs`
+  - PK `(session_id, share_id, share_epoch)`, `key_version`, `status(staging|active|retired)`, `base_epoch`, `manifest_hash`, `signed_document`, `created_at`, `activated_at`
+- `session_key_envelopes`
+  - PK `(session_id, share_id, share_epoch, key_version, recipient_type, recipient_id)`, `envelope`, `created_at`
+  - `recipient_type`은 `device|recovery`. 조회는 인증된 기기 자신의 봉투 또는 복구 흐름의 복구 봉투만 허용한다.
+- `session_share` 확장
+  - 기존 `session_id`, `user_id`, `created_at`에 추가: `share_id TEXT NOT NULL UNIQUE`, `encryption_mode TEXT NOT NULL DEFAULT 'standard'`, `crypto_version INTEGER`, `share_epoch INTEGER NOT NULL DEFAULT 1`, `key_version INTEGER NOT NULL DEFAULT 1`, `rotation_state TEXT`, `updated_at INTEGER`
+  - Private으로 공유할 때 `share_id`를 새로 발급한다.
+- `device_cursor` 확장
+  - `share_id` 컬럼을 추가한다. 오래된 `share_id`의 커서는 새 공유본에 쓰지 않고 삭제·초기화한다.
+- `sessions_meta`
+  - Private 행에는 실제 제목·agent·model·비용·토큰 수·parent_id 등을 저장하지 않는다. `title`은 빈 값 또는 일반 표시로 두고 API 응답에서 null 처리하며, 모드·수정 시각만 노출한다.
+  - Private 공유 시작 시 최소 행으로 초기화하고, `remove` 시 삭제한다.
+- `commands`, `pending_approvals`
+  - v1 Private은 웹 명령·승인을 지원하지 않는다. Private 세션에 대한 명령·승인 행을 저장·생성·처리하지 않는다.
 
-### 논리 API
+### SessionRoom DO와 콘텐츠 API
 
-- 기기 공개키 등록·조회, 링크 요청 생성·조회·승인·취소·만료, 로스터 조회·CAS 저장
-- 링크 승인 커밋: 요청 `pending`·TTL 유효·기준 `roster_version` 일치를 조건으로 로스터·기기 키·봉투·요청 상태를 하나의 D1 배치로 갱신
-- 온라인 승인 기기의 대기 링크 요청 조회, WebSocket 해결 이벤트 전파, 폴링 폴백
-- 복구 레코드 저장·조회, 복구 승인 등록(로스터 CAS 포함)
-- 세션 봉투 조회(자기 기기 것만)·업로드
-- 회전 준비/청크 업로드/활성화 CAS
-- Private 콘텐츠는 암호문 청크·행만 업로드·다운로드
-- `share`/`remove`/모드 메타데이터 엔드포인트. `remove`는 DO 본문과 D1 봉투·epoch·연동·커서·목록 메타데이터를 모두 삭제
-- `devices` 제거: 토큰 폐기·기기 해제·로스터 revoke·영향 세션 회전을 활성 PC 요청으로 처리
-- 웹 API: Private 세션 상세는 없는 세션 처리 또는 `/sessions` 리다이렉트, Private 명령·승인 생성/처리는 거부
+- 6절의 `private_message`, `private_part`, `private_state`, `private_meta` 테이블을 사용한다.
+- DO 내부 엔드포인트(논리):
+  - `POST /append-private`: `private_meta`의 `share_id`/`share_epoch`/`key_version`을 확인하고 행 upsert, `session_version` 갱신.
+  - `GET /list-private?sinceTime=&sinceId=&limit=`: 암호문 행과 상태, 커서, total 반환. payload를 파싱하지 않는다.
+  - `POST /reset-private`: Private 테이블과 `private_meta`를 비우고 버전을 초기화. `share`/`remove`에서 호출.
+  - 기존 `/version`은 공유한다.
+- Worker 데몬 API:
+  - `POST /api/daemon/session-messages`: `session_share.encryption_mode`로 분기. Private 본문은 6절 형식이며 `shareId`, `shareEpoch`, `keyVersion`이 현재 값과 다르면 409. Standard 요청이 Private 세션에 오거나 그 반대도 거부한다.
+  - `GET /api/daemon/session-messages?sessionId=&sinceTime=&sinceId=&limit=`: Private이면 `shareId`, `shareEpoch`, `keyVersion`과 암호문 payload를 반환. 서버는 복호화하지 않는다.
+  - `GET /api/daemon/session-messages/shares`: `encryptionMode`, `shareId`, `shareEpoch`, `keyVersion`을 포함. Private은 `title: null`.
+  - `GET /api/daemon/session-messages/shared`: 연동된 공유 세션 목록에 같은 필드를 포함.
+  - `POST /api/daemon/session-messages/share`: 요청에 `mode`와 Private이면 새 `shareId`를 포함. 서버는 `session_share`와 `sessions_meta` 최소 행을 준비하고, Private이면 `private_meta`를 초기화한다.
+  - `DELETE /api/daemon/session-messages/share?sessionId=`: `remove`. DO의 Standard 행 또는 Private 테이블·메타를 비우고, D1의 `session_key_envelopes`, `session_epochs`, `session_share`, `session_link`, `device_cursor`, `sessions_meta`를 삭제한다. 로컬 세션은 건드리지 않는다.
+
+### 기기·링크·복구·회전 API
+
+- 기기 키·로스터:
+  - `POST /api/daemon/e2ee/device-keys`: 기기 공개키 등록. 기존 활성 키가 있으면 `pending`으로만 등록하고 덮어쓰지 않는다.
+  - `GET /api/daemon/e2ee/roster`: 최신 로스터 및 요청한 버전 이후 문서 조회.
+  - `PUT /api/daemon/e2ee/roster`: `base_roster_version`과 `prev_hash` 조건 CAS 저장. 서버는 클라이언트 서명 검증 결과를 강제하지 않더라도 조건에 맞지 않으면 409.
+- 링크 요청:
+  - `POST /api/daemon/e2ee/link-requests`: 새 기기의 서명 요청 생성. TTL·rate limit 적용.
+  - `GET /api/daemon/e2ee/link-requests?status=pending`: 기존 활성 기기의 대기 요청 목록. 새 기기 자신의 요청 조회도 허용한다.
+  - `POST /api/daemon/e2ee/link-requests/:id/cancel`: 새 기기 취소. 상태를 `cancelled`로 바꾸고 WS `link-resolved`를 보낸다.
+  - `POST /api/daemon/e2ee/link-requests/:id/approve`: 본문에 `baseRosterVersion`, 서명 로스터, 기기 봉투 목록. 요청 `pending`·TTL 유효·기준 `roster_version` 일치를 조건으로 로스터·기기 키 active·봉투·요청 `approved`를 하나의 D1 배치로 커밋한다. 실패는 409이며 다른 승인 기기에 `link-resolved`를 보낸다.
+- 승인 알림:
+  - NotificationRoom 이벤트에 `link-request`, `link-resolved`를 추가한다. DeviceVariables의 인증된 기기만 해당 사용자 방의 이벤트를 받는다.
+  - WebSocket을 놓친 기기는 링크 요청 목록 폴링으로 해결 상태를 확인한다.
+- 복구:
+  - 복구 레코드 조회·저장. 복구 비밀번호는 서버로 보내지 않고 클라이언트가 `R_seed`를 복호화한다.
+  - `R_sign`으로 서명한 복구 로스터 갱신은 기준 `roster_version` CAS로 커밋하고, 새 기기의 공개키 활성화와 봉투 등록을 같은 조건으로 처리한다.
+- 봉투:
+  - `GET /api/daemon/e2ee/envelopes?sessionId=&shareId=&shareEpoch=&keyVersion=`: 자기 기기 봉투만 조회.
+  - `PUT /api/daemon/e2ee/envelopes`: 활성 기기가 해당 공유본·epoch의 봉투를 저장. 키·세대가 현재 상태와 맞지 않으면 거부.
+- 회전:
+  - `POST /api/daemon/e2ee/sessions/:sessionId/rotate/prepare`: `base_epoch` CAS로 `staging` 전환, 이후 이전 epoch 쓰기 거부.
+  - 청크·manifest·서명 epoch 문서·새 봉투 업로드 후 `POST .../activate`: `share_epoch`/`key_version` 조건부 전환. 성공 후 이전 epoch 암호문·봉투 삭제.
+- 기기 제거:
+  - 활성 PC가 보내는 제거 요청에서 토큰 폐기·`unlinked_at`·대기 명령 만료·로스터 revoke·영향 세션 회전을 처리한다. 제거된 기기의 링크 요청·승인·재등록을 거부한다.
+  - 웹 `/devices`는 서버 토큰만 해제해 E2EE 제거가 불완전해지므로, Private 공유가 있는 계정의 E2EE 활성 기기는 웹에서 제거하지 못하게 막고 `localagents devices`로 안내한다.
+
+### 웹 API와 화면
+
+- `GET /api/web/sessions`: `encryptionMode`를 포함해 반환한다. Private 항목은 `title: null`과 수정 시각 등 최소 필드만 내린다.
+- 웹 `sessions` 목록은 Private 항목을 동일한 잠금 아이템으로 렌더링한다. 클릭을 막거나, 클릭 시 “Private sessions can't be viewed in the web inbox.” 모달을 띄운다.
+- `GET /api/web/sessions/:id`, `GET /api/web/messages?tabId=`, 웹 명령·승인 API는 Private 세션에 대해 404(없는 세션 처리) 또는 403으로 거부하고 내용을 반환하지 않는다.
+- `/sessions/[sessionId]` 직접 진입 시 Private이면 없는 세션 페이지 또는 `/sessions` 리다이렉트로 보낸다.
+- Private 세션에 대한 웹 명령 생성·승인 처리 경로는 구현하지 않는다.
 
 서버는 어떤 요청에서도 `K_s`, `D_seed`, `R_seed`, 복구 비밀번호를 받지 않는다. 링크·복구·회전 요청에는 rate limit, 크기 제한, idempotency key를 둔다.
 
@@ -630,9 +817,9 @@ The local session stays on this PC. [y/N]
 ## 13. 구현 단계와 검증
 
 1. 프로토콜 문서 확정 및 테스트 벡터 작성
-2. 로컬 암호 모듈: `node:crypto` 기반 시드 파생·내용 암호화·봉투·서명, `@noble/hashes` 2.5.0 기반 Argon2id, 테스트 벡터
+2. 로컬 암호 모듈: `node:crypto` 기반 시드 파생·내용 암호화·봉투·서명, `@noble/hashes` 2.5.0 기반 Argon2id, canonical JSON과 테스트 벡터
 3. D1/DO 스키마와 서버 API를 feature flag 뒤에 추가
-4. `share` Private, 복구 비밀번호 필수 설정, 웹 잠금, `sessions`의 `remove`
+4. `share` Private, 복구 비밀번호 필수 설정, Private DO 저장·동기화, 웹 잠금, `sessions`의 `remove`
 5. `link` SAS, 자동 승인 창, `approve` 폴백, 키 전달, 온라인 기기 없을 때 Standard 계속·Private 재시도 안내
 6. `recover` 별도 TUI와 no-echo 비밀번호 입력
 7. `devices` 기기 제거, 회전, epoch fencing
@@ -640,18 +827,20 @@ The local session stays on this PC. [y/N]
 
 검증 항목:
 
-- 봉투·내용·복구 레코드 변조, 잘못된 키, 잘못된 AAD(다른 `share_id`·epoch·필드) 실패
+- 봉투·내용·복구 레코드 변조, 잘못된 키, 잘못된 AAD(다른 `share_id`·epoch·필드·행 ID·ordinal) 실패
 - 로스터 서명 사슬·`prev_hash`, 공개키 바꿔치기·rollback/fork 거부
 - 기존 로그인 기기가 같은 `device_id`로 활성 공개키를 덮어쓰지 못함
 - 첫 Private `share`에서 복구 비밀번호 필수, 취소 시 업로드 없음
 - 승인되지 않은 PC의 Private `share` 거부(genesis 예외)
+- Private 업로드의 `share_id`/`share_epoch`/`key_version` 불일치 거부
+- Private payload를 서버가 파싱하지 않고, `sessions_meta`·`commands`·`pending_approvals`에 평문/행이 없는지 확인
 - 두 기기 동시 승인·동시 회전의 조건부 업데이트 승자 하나, 패자 창 닫힘
 - 온라인 승인 기기 자동 창, `approve` 폴백, 한 기기 승인 시 다른 창 종료, 취소·TTL·만료 처리
 - 온라인 승인 기기가 없을 때 Standard는 계속 link되고 Private 재시도 안내가 표시됨
 - 이미 link한 PC에서 `link` 재실행 시 Private 승인·연결
-- `remove`가 DO 본문·봉투·epoch·커서·목록 메타데이터를 모두 삭제하고 로컬 세션은 유지
-- `remove` 후 재공유가 새 `share_id`를 발급하고 예전 캐시와 섞이지 않음
-- 웹 잠금 목록, Private 상세 직접 URL 차단, 명령·승인 API 거부
+- `remove`가 DO Private 테이블·Standard 행·봉투·epoch·커서·목록 메타데이터를 모두 삭제하고 로컬 세션은 유지
+- `remove` 후 재공유가 새 `share_id`를 발급하고 예전 캐시·커서와 섞이지 않음
+- 웹 `sessions` 목록의 동일한 Private 잠금 아이템, 클릭 차단 또는 모달, 상세 직접 URL 차단, 상세·메시지·명령·승인 API 거부
 - `recover` 후 새 기기 등록과 기존 기기 유지, 기존 로컬 세션 덮어쓰기 방지
 - `devices` 제거 시 토큰 폐기·로스터 제거·영향 세션 회전, 마지막 활성 기기 제거 차단
 - 회전 후 제거 기기가 새 서버 데이터를 열지 못함
@@ -675,5 +864,7 @@ The local session stays on this PC. [y/N]
 12. 암호 라이브러리: `node:crypto` + `@noble/hashes` 2.5.0, 버전 고정과 테스트 벡터 추가
 13. 승인 창: 재시작 질문창과 분리, OpenCode 실행 여부 무관, 요청별 상태·종료
 14. 명령 표면: `share`, `link`, `approve`, `recover`, `sessions`, `devices`. `remove`는 `sessions` 하위, `devices` 제거는 `devices` 하위
-15. 동기화: 기존 행·커서·버전 게이트 구조 재사용, 내용 필드만 암호화. 별도 `e2ee-sync.md`는 만들지 않고 6·11·12절에 반영
+15. 동기화: 기존 커서·버전 게이트·repair 구조 재사용. Private은 DO 별도 테이블에 행 전체를 하나의 암호문 payload로 저장하고, 서버는 upsert·정렬·커서용 ID/시각/작성 기기만 평문으로 둔다. 별도 `e2ee-sync.md`는 만들지 않고 6·11·12절에 반영
 16. Private 안내 문구는 원인·주체 설명보다 상황과 다음 행동을 보여준다. 승인 기기가 없으면 “No PC that has shared or linked the Private sessions is online.”로 알리고, 켠 뒤 `localagents link`를 다시 실행하게 한다. 승인되지 않은 PC의 `share`도 `localagents link` 후 다시 시도하게 안내한다.
+17. 웹 Private 표시: 모든 Private 공유 세션을 동일한 잠금 아이템으로 표시한다. 클릭을 막거나 “Private sessions can't be viewed in the web inbox.” 모달을 띄우고, 직접 URL·상세·메시지·명령·승인 API를 막는다.
+18. v1 Private에서는 웹 명령·승인을 지원하지 않고 저장하지 않는다. 기존에 Private 공유 세션은 없으므로 과거 Private 평문 정리 마이그레이션은 없다. Standard → `remove` → Private 재공유 시 `remove`가 기존 `sessions_meta`와 연동 정보를 삭제한다.
