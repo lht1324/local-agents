@@ -50,6 +50,67 @@ function run(cmd: string, args: string[]): { ok: boolean; out: string } {
     }
 }
 
+function runtimeDependencies(pkg: Record<string, unknown>): string[] {
+    const deps = pkg.dependencies;
+    if (!deps || typeof deps !== "object") {
+        return [];
+    }
+    return Object.keys(deps as Record<string, unknown>);
+}
+
+// 설치본은 node_modules를 함께 복사하지 않으므로 런타임 의존성만 따로 복사한다.
+function copyRuntimeDependencies(sourceRoot: string, target: string): void {
+    const pkgPath = join(sourceRoot, "package.json");
+    if (!existsSync(pkgPath)) {
+        return;
+    }
+    let rootPkg: Record<string, unknown>;
+    try {
+        rootPkg = JSON.parse(readFileSync(pkgPath, "utf8")) as Record<string, unknown>;
+    } catch {
+        return;
+    }
+    const queue = runtimeDependencies(rootPkg);
+    if (queue.length === 0) {
+        return;
+    }
+    const sourceModules = join(sourceRoot, "node_modules");
+    if (!existsSync(sourceModules)) {
+        throw new Error("runtime dependencies are missing; run npm install first");
+    }
+    const targetModules = join(target, "node_modules");
+    rmSync(targetModules, { recursive: true, force: true });
+    const seen = new Set<string>();
+    while (queue.length > 0) {
+        const name = queue.shift();
+        if (!name || seen.has(name)) {
+            continue;
+        }
+        seen.add(name);
+        const from = join(sourceModules, name);
+        if (!existsSync(from)) {
+            throw new Error(`runtime dependency is missing: ${name}`);
+        }
+        const to = join(targetModules, name);
+        mkdirSync(dirname(to), { recursive: true });
+        cpSync(from, to, { recursive: true });
+        const depPkgPath = join(from, "package.json");
+        if (!existsSync(depPkgPath)) {
+            continue;
+        }
+        try {
+            const depPkg = JSON.parse(readFileSync(depPkgPath, "utf8")) as Record<string, unknown>;
+            queue.push(...runtimeDependencies(depPkg));
+            const optional = depPkg.optionalDependencies;
+            if (optional && typeof optional === "object") {
+                queue.push(...Object.keys(optional as Record<string, unknown>));
+            }
+        } catch {
+            // 의존성 package.json을 읽지 못하면 그 이상은 따라가지 않는다.
+        }
+    }
+}
+
 // 지금 실행 중인 dist 디렉토리를 안정 경로로 복사한다.
 function copyPayload(): string {
     // npx는 node_modules/.bin의 심볼릭 링크로 실행하므로 process.argv[1]의 dirname에는
@@ -63,14 +124,16 @@ function copyPayload(): string {
         // 이미 안정 경로에서 실행 중 (서비스가 이 경로로 돌고 있다).
         return target;
     }
+    const sourceRoot = dirname(source);
     mkdirSync(target, { recursive: true });
     rmSync(join(target, "dist"), { recursive: true, force: true });
     cpSync(source, join(target, "dist"), { recursive: true });
-    const pkg = join(dirname(source), "package.json");
+    const pkg = join(sourceRoot, "package.json");
     if (existsSync(pkg)) {
         cpSync(pkg, join(target, "package.json"));
     }
-    const plugin = join(dirname(source), "plugin");
+    copyRuntimeDependencies(sourceRoot, target);
+    const plugin = join(sourceRoot, "plugin");
     if (existsSync(plugin)) {
         rmSync(join(target, "plugin"), { recursive: true, force: true });
         cpSync(plugin, join(target, "plugin"), { recursive: true });
