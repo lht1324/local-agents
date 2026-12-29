@@ -29,7 +29,8 @@ interface AppInfo {
     age: number | null;
 }
 
-const APP_PATTERN = platform() === "darwin" ? "OpenCode.app/Contents/MacOS" : "/usr/lib/opencode-desktop";
+const APP_PATTERN =
+    platform() === "darwin" ? "OpenCode.app/Contents/MacOS" : "(^|/)opencode-desktop($|[[:space:]])";
 
 // 데몬 종료 시 감시 타이머와 열린 대화상자를 정리한다.
 // (정리하지 않으면 setInterval이 이벤트 루프를 잡아 프로세스가 끝나지 않는다)
@@ -321,16 +322,16 @@ function restartApp(): void {
     }
     if (platform() === "linux") {
         // OpenCode 데스크톱(Electron) 프로세스만 종료한다. 서버 프로세스는 건드리지 않는다.
-        execFile("pkill", ["-f", "/usr/lib/opencode-desktop"], () => {
+        execFile("pkill", ["-f", APP_PATTERN], () => {
             const started = Date.now();
             const wait = (): void => {
-                execFile("pgrep", ["-f", "/usr/lib/opencode-desktop"], (err) => {
+                execFile("pgrep", ["-f", APP_PATTERN], (err) => {
                     if (err) {
                         launchDesktop();
                         return;
                     }
                     if (Date.now() - started > 5_000) {
-                        execFile("pkill", ["-KILL", "-f", "/usr/lib/opencode-desktop"], () => launchDesktop());
+                        execFile("pkill", ["-KILL", "-f", APP_PATTERN], () => launchDesktop());
                         return;
                     }
                     setTimeout(wait, 250);

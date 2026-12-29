@@ -19,6 +19,7 @@ import {
     privateShareRef,
     privateSharesOf,
     receiveApprovedLinkKeys,
+    receiveMissingPrivateKeys,
     recoverPrivateAccess,
     removeE2eeDevice,
     rotateAllPrivateSessions,
@@ -42,6 +43,7 @@ import {
     shareSession,
     syncShared,
     uploadSession,
+    type ShareInfo,
 } from "./rawsync";
 import { queueNotice } from "./notice";
 import { queueRestartPrompt, shutdownPrompts } from "./appPrompt";
@@ -195,13 +197,22 @@ function putCount(label: string, done: number, total: number | null): void {
 }
 
 // 로컬 세션 하나를 고른다. 공유 시작(share)에서 쓴다.
-async function pickLocalSession(server: DiscoveredServer, prompt: string): Promise<string | null> {
+async function pickLocalSession(
+    server: DiscoveredServer,
+    prompt: string,
+    excludeIds?: Set<string>,
+): Promise<string | null> {
     const body = (await apiGet(server, "/session")) as
         | { data?: { id: string; title?: string }[] }
         | { id: string; title?: string }[];
-    const list = (Array.isArray(body) ? body : (body.data ?? [])).filter((item) => typeof item.id === "string");
-    if (list.length === 0) {
+    const all = (Array.isArray(body) ? body : (body.data ?? [])).filter((item) => typeof item.id === "string");
+    if (all.length === 0) {
         console.log("no sessions.");
+        return null;
+    }
+    const list = excludeIds && excludeIds.size > 0 ? all.filter((item) => !excludeIds.has(item.id)) : all;
+    if (list.length === 0) {
+        console.log("Every local session is already shared. Remove one from the server first with `localagents sessions`.");
         return null;
     }
     console.log(prompt);
@@ -209,7 +220,11 @@ async function pickLocalSession(server: DiscoveredServer, prompt: string): Promi
         list.map((item) => item.title ?? item.id.slice(0, 12)),
         [],
     );
-    return picked.length > 0 ? list[picked[0]].id : null;
+    if (picked.length === 0) {
+        console.log("Nothing picked.");
+        return null;
+    }
+    return list[picked[0]].id;
 }
 
 async function setupRecoveryRecord(userId: string): Promise<RecoveryRecord | null> {
@@ -246,9 +261,15 @@ async function setupRecoveryRecord(userId: string): Promise<RecoveryRecord | nul
 async function onShare(arg?: string): Promise<void> {
     const auth = await ensureAuth();
     const server = await ensureServer();
-    const sessionId = arg && arg.length > 0 ? arg : await pickLocalSession(server, "Pick a session to share");
+    const existingShares = await listShares();
+    const sharedIds = new Set(existingShares.map((share) => share.sessionId));
+    const explicitId = arg && arg.length > 0 ? arg : null;
+    if (explicitId && sharedIds.has(explicitId)) {
+        console.log(`${explicitId} is already shared. Remove it first with \`localagents sessions\` to share again.`);
+        return;
+    }
+    const sessionId = explicitId ?? (await pickLocalSession(server, "Pick a session to share", sharedIds));
     if (!sessionId) {
-        console.log("Nothing picked.");
         return;
     }
     let mode: "standard" | "private" = "standard";
@@ -360,25 +381,115 @@ async function chooseFolder(title: string, startDir: string | null, prompt: stri
     }
 }
 
+function privateShareTimeLabel(share: ShareInfo): string {
+    const sharedAt = Date.parse(share.sharedAt);
+    if (!Number.isFinite(sharedAt)) {
+        return "[Private] shared recently";
+    }
+    const elapsed = Date.now() - sharedAt;
+    if (elapsed < 60_000) {
+        return "[Private] shared just now";
+    }
+    return `[Private] shared ${ago(elapsed)}`;
+}
+
+async function ensureShareLabel(share: ShareInfo): Promise<string> {
+    if (share.encryptionMode === "private") {
+        const title = await getPrivateShareTitle(share);
+        if (title) {
+            share.title = title;
+            return `[Private] ${title}`;
+        }
+        return privateShareTimeLabel(share);
+    }
+    return `[Standard] ${share.title ?? share.sessionId.slice(0, 12)}`;
+}
+
 // link는 기기당 한 번이다. 그래서 이 시점에 프로젝트 폴더를 항상 확정한다.
 async function onLink(arg?: string, dirArg?: string): Promise<void> {
     await ensureAuth();
-    let shares = await listShares();
-    if (shares.length === 0) {
+    const allShares = await listShares();
+    if (allShares.length === 0) {
         console.log("no shared sessions. run `localagents share` on the other PC first.");
         return;
     }
-    let privateUnavailable = false;
-    const privateShares = privateSharesOf(shares);
-    if (privateShares.length > 0) {
+    invalidateSharedCache();
+    const linkedIds = new Set((await listShared()).map((item) => item.sessionId));
+    const explicitId = arg && arg.length > 0 ? arg : null;
+    let shares: ShareInfo[];
+    let explicitLinked = false;
+    if (explicitId) {
+        const match = allShares.find((item) => item.sessionId === explicitId);
+        if (!match) {
+            console.log(`${explicitId} is not a shared session.`);
+            return;
+        }
+        shares = [match];
+        explicitLinked = linkedIds.has(explicitId);
+    } else {
+        shares = allShares.filter((item) => !linkedIds.has(item.sessionId));
+        if (shares.length === 0) {
+            console.log("Every shared session is already linked to this PC.");
+            return;
+        }
+    }
+
+    const labels = new Map<string, string>();
+    for (const share of shares) {
+        labels.set(share.sessionId, await ensureShareLabel(share));
+    }
+    const labelOf = (share: ShareInfo): string =>
+        labels.get(share.sessionId) ??
+        (share.encryptionMode === "private"
+            ? privateShareTimeLabel(share)
+            : `[Standard] ${share.title ?? share.sessionId.slice(0, 12)}`);
+
+    let targets: string[] = [];
+    if (explicitId) {
+        targets = [explicitId];
+        if (explicitLinked) {
+            console.log(`${labelOf(shares[0])} is already linked to this PC. Re-linking to update its folder.`);
+        }
+    } else if (shares.length === 1) {
+        // 하나뿐이면 체크박스로 번거롭게 하지 않는다.
+        targets = [shares[0].sessionId];
+        console.log(`1 shared session: ${labelOf(shares[0])}`);
+    } else {
+        console.log(`Shared sessions: ${shares.length}`);
+        console.log("Choose the sessions to link to this PC.");
+        console.log("  space = select · enter = confirm · ctrl+c = cancel");
+        const picked = await checkboxPick(
+            shares.map((item) =>
+                item.encryptionMode === "private" ? labelOf(item) : `${labelOf(item)} · ${item.sessionId}`,
+            ),
+            [],
+        );
+        if (picked.length === 0) {
+            console.log("Nothing picked.");
+            return;
+        }
+        targets = picked.map((index) => shares[index].sessionId);
+    }
+    if (dirArg && targets.length !== 1) {
+        console.log("--dir can only be used when linking a single session.");
+        return;
+    }
+
+    const selectedPrivate = privateSharesOf(
+        targets
+            .map((sessionId) => shares.find((item) => item.sessionId === sessionId))
+            .filter((item): item is ShareInfo => Boolean(item)),
+    );
+    let privateUnavailableReason: string | null = null;
+    if (selectedPrivate.length > 0) {
         let status: string | null = null;
         try {
             status = await getMyDeviceKeyStatus();
         } catch (error) {
             console.log(`Private sessions are unavailable: ${error instanceof Error ? error.message : String(error)}`);
-            privateUnavailable = true;
+            privateUnavailableReason = "private sessions are unavailable";
         }
-        if (!privateUnavailable && status !== "active") {
+        if (!privateUnavailableReason && status !== "active") {
             let online: Awaited<ReturnType<typeof listOnlineOtherE2eeDevices>> = [];
             try {
                 online = await listOnlineOtherE2eeDevices();
@@ -387,10 +498,9 @@ async function onLink(arg?: string, dirArg?: string): Promise<void> {
             }
             if (online.length === 0) {
                 console.log("No PC that has shared or linked the Private sessions is online.\n");
-                console.log("Standard sessions can still be linked.");
-                console.log("To link Private sessions, turn on another PC that has shared or");
-                console.log("linked them, then run `localagents link` again.");
-                privateUnavailable = true;
+                console.log("Turn on another PC that has shared or linked them, then run `localagents link` again.");
+                console.log("If you no longer have another PC, use `localagents recover`.");
+                privateUnavailableReason = "no linked PC was online to approve it";
             } else {
                 console.log("Waiting for approval on another PC...");
                 try {
@@ -408,71 +518,50 @@ async function onLink(arg?: string, dirArg?: string): Promise<void> {
                         process.off("SIGINT", onSigint);
                     }
                     if (resolved.status === "approved") {
-                        const count = await receiveApprovedLinkKeys(resolved);
-                        for (const share of privateShares) {
-                            const title = await getPrivateShareTitle(share);
-                            if (title) {
-                                share.title = title;
-                            }
-                        }
+                        const count = await receiveApprovedLinkKeys(resolved, selectedPrivate);
                         console.log(`\nLinked ${count} Private session${count === 1 ? "" : "s"} to this PC.`);
                     } else if (resolved.status === "cancelled") {
                         console.log("\nApproval was cancelled.");
-                        privateUnavailable = true;
+                        privateUnavailableReason = "approval was cancelled";
                     } else {
                         console.log("\nApproval timed out. run `localagents link` again.");
-                        privateUnavailable = true;
+                        privateUnavailableReason = "approval timed out";
                     }
                 } catch (error) {
                     console.log(`\nPrivate approval failed: ${error instanceof Error ? error.message : String(error)}`);
-                    privateUnavailable = true;
+                    privateUnavailableReason = "private approval failed";
+                }
+            }
+        } else if (!privateUnavailableReason && status === "active") {
+            try {
+                await receiveMissingPrivateKeys(selectedPrivate);
+            } catch (error) {
+                console.log(
+                    `Private session keys are unavailable: ${error instanceof Error ? error.message : String(error)}`,
+                );
+                privateUnavailableReason = "private session keys were unavailable";
+            }
+        }
+
+        if (privateUnavailableReason) {
+            const blocked = new Set(selectedPrivate.map((share) => share.sessionId));
+            targets = targets.filter((sessionId) => !blocked.has(sessionId));
+            if (targets.length === 0) {
+                console.log(`Private sessions weren't linked: ${privateUnavailableReason}.`);
+                return;
+            }
+            console.log(
+                `Private sessions weren't linked: ${privateUnavailableReason}. Continuing with Standard sessions.`,
+            );
+        } else {
+            for (const share of selectedPrivate) {
+                const title = await getPrivateShareTitle(share);
+                if (title) {
+                    share.title = title;
+                    labels.set(share.sessionId, `[Private] ${title}`);
                 }
             }
         }
-    }
-    if (privateUnavailable) {
-        shares = shares.filter((share) => share.encryptionMode !== "private");
-        if (shares.length === 0) {
-            console.log("");
-            console.log("No PC that has shared or linked the Private sessions is online.\n");
-            console.log("Turn on another PC that has shared or linked them, then run:");
-            console.log("    localagents link\n");
-            console.log("If you no longer have another PC, use:");
-            console.log("    localagents recover");
-            return;
-        }
-    }
-    const labelOf = (item: { sessionId: string; title: string | null; encryptionMode?: string }): string =>
-        `${item.encryptionMode === "private" ? "[Private]" : "[Standard]"} ${item.title ?? item.sessionId.slice(0, 12)}`;
-
-    let targets: string[] = [];
-    if (arg && arg.length > 0) {
-        if (!shares.some((item) => item.sessionId === arg)) {
-            console.log(`${arg} is not a shared session.`);
-            return;
-        }
-        targets = [arg];
-    } else if (shares.length === 1) {
-        // 하나뿐이면 체크박스로 번거롭게 하지 않는다.
-        targets = [shares[0].sessionId];
-        console.log(`1 shared session: ${labelOf(shares[0])}`);
-    } else {
-        console.log(`Shared sessions: ${shares.length}`);
-        console.log("Choose the sessions to link to this PC.");
-        console.log("  space = select · enter = confirm · ctrl+c = cancel");
-        const picked = await checkboxPick(
-            shares.map((item) => `${labelOf(item)} · ${item.sessionId}`),
-            [],
-        );
-        if (picked.length === 0) {
-            console.log("Nothing picked.");
-            return;
-        }
-        targets = picked.map((index) => shares[index].sessionId);
-    }
-    if (dirArg && targets.length !== 1) {
-        console.log("--dir can only be used when linking a single session.");
-        return;
     }
 
     console.log("");
@@ -580,11 +669,6 @@ async function onLink(arg?: string, dirArg?: string): Promise<void> {
             console.log(`  ${item.title}`);
             console.log(`    localagents link ${item.id}`);
         }
-    }
-    if (privateUnavailable) {
-        console.log(`Private sessions weren't linked because no other linked PC was online.`);
-        console.log("Turn on a PC that has shared or linked them, then run:");
-        console.log("    localagents link");
     }
     if (linked.length === 0) {
         console.log("nothing was linked.");

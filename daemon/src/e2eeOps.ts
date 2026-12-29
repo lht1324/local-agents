@@ -591,12 +591,11 @@ export async function waitForLinkRequest(
     }
 }
 
-export async function receiveApprovedLinkKeys(request: LinkRequestRow): Promise<number> {
+async function receiveDeviceEnvelopes(
+    shares: ShareInfo[],
+    fallbackSenderDeviceId?: string,
+): Promise<number> {
     const { userId, deviceId, keys } = ensureLocalIdentity();
-    if (!request.resolvedByDeviceId) {
-        throw new Error("approval device id is missing");
-    }
-    const shares = privateSharesOf(await listShares());
     let count = 0;
     for (const share of shares) {
         const sessionId = share.sessionId;
@@ -614,9 +613,12 @@ export async function receiveApprovedLinkKeys(request: LinkRequestRow): Promise<
             data?: { envelope?: string | null; senderDeviceId?: string | null };
         };
         const envelope = body.data?.envelope;
-        const senderDeviceId = body.data?.senderDeviceId ?? request.resolvedByDeviceId;
+        const senderDeviceId = body.data?.senderDeviceId ?? fallbackSenderDeviceId;
         if (!envelope) {
             throw new Error(`missing key envelope for ${sessionId.slice(0, 12)}`);
+        }
+        if (!senderDeviceId) {
+            throw new Error(`key envelope sender is missing for ${sessionId.slice(0, 12)}`);
         }
         const aad = envelopeAadBytes({
             userId,
@@ -634,6 +636,40 @@ export async function receiveApprovedLinkKeys(request: LinkRequestRow): Promise<
     }
     invalidateSharedCache();
     return count;
+}
+
+export async function receiveApprovedLinkKeys(
+    request: LinkRequestRow,
+    selectedShares?: ShareInfo[],
+): Promise<number> {
+    if (!request.resolvedByDeviceId) {
+        throw new Error("approval device id is missing");
+    }
+    const shares = selectedShares ?? privateSharesOf(await listShares());
+    return receiveDeviceEnvelopes(shares, request.resolvedByDeviceId);
+}
+
+function hasValidSessionKey(share: ShareInfo): boolean {
+    const shareId = share.shareId;
+    if (!shareId) {
+        return false;
+    }
+    const stored = getSessionKey(share.sessionId);
+    return Boolean(
+        stored &&
+            stored.shareId === shareId &&
+            stored.shareEpoch === (share.shareEpoch ?? 1) &&
+            stored.keyVersion === (share.keyVersion ?? 1),
+    );
+}
+
+// 이미 승인된 기기가 나중에 새 Private 세션을 link할 때 자기 기기 봉투를 받아 복호화한다.
+export async function receiveMissingPrivateKeys(shares: ShareInfo[]): Promise<number> {
+    const missing = shares.filter((share) => !hasValidSessionKey(share));
+    if (missing.length === 0) {
+        return 0;
+    }
+    return receiveDeviceEnvelopes(missing);
 }
 
 export async function listPendingLinkRequests(): Promise<LinkRequestRow[]> {

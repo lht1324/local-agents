@@ -124,7 +124,8 @@ export default function SessionsPage() {
                             Private session
                         </h2>
                         <p className="mt-2 text-sm text-dim">
-                            Private sessions can't be viewed in the web inbox.
+                            Private sessions can't be viewed in the web inbox. Open this session on one of your linked
+                            PCs — for example over SSH.
                         </p>
                         <button
                             type="button"
