@@ -1540,6 +1540,8 @@ async function onRun(): Promise<void> {
     }
     // 항시 서버는 죽이지 않는다. 다음 run이 이어쓴다.
     console.log("run: stopped");
+    // WebSocket 등 남은 핸들이 이벤트 루프를 잡아 서비스 재시작을 지연시키지 않게 한다.
+    process.exit(0);
 }
 
 // Node 22.13 미만은 node:sqlite를 쓸 수 없다. 명령을 실행하기 전에 한 번에 알려준다

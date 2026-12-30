@@ -1334,6 +1334,9 @@ e2ee.post("/devices/:deviceId/remove", async (c) => {
         userId,
         targetDeviceId,
     );
+    // 제거된 기기는 완전히 unlink한다. 재로그인해도 기존 공유 세션에 자동 연결되지 않는다.
+    await d1Run("DELETE FROM session_link WHERE user_id = ? AND device_id = ?", userId, targetDeviceId);
+    await d1Run("DELETE FROM device_cursor WHERE user_id = ? AND device_id = ?", userId, targetDeviceId);
     await syncDeviceKeysFromRoster(userId, value.document);
     return getBaseResponse({
         success: true,
