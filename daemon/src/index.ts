@@ -587,6 +587,17 @@ async function onLink(arg?: string, dirArg?: string): Promise<void> {
         console.log(`${position}${title}`);
 
         const currentDir = readSessionState(sessionId)?.directory ?? null;
+        if (sessionExists(sessionId)) {
+            console.log("  Existing local session found. Server history will be merged into it.");
+            if (process.stdin.isTTY && !dirArg) {
+                const answer = await askTyped("  Continue linking and merge with the local copy? [Y/n]: ");
+                if (/^n(o)?$/i.test(answer.trim())) {
+                    console.log("  skipped.");
+                    skipped.push({ title, id: sessionId, reason: "local copy kept" });
+                    continue;
+                }
+            }
+        }
 
         let directory: string | null = null;
         if (dirArg) {
