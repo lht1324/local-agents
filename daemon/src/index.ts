@@ -885,6 +885,7 @@ async function onRecover(): Promise<void> {
                 privateShareRef(share),
             );
             process.stdout.write("\n");
+            await linkSession(sessionId);
             setSessionProject(sessionId, directory);
             restored.push({ title, id: sessionId, directory, applied: result.applied });
         } catch (error) {
