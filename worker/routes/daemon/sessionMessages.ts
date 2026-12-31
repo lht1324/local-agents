@@ -946,6 +946,7 @@ daemonLog.post("/share", async (c) => {
             await d1Run("DELETE FROM sessions_meta WHERE user_id = ? AND id = ?", userId, sessionId);
             return getBaseResponse({ success: false, status: 500, error: "session store failed" });
         }
+        notifyInBackground(c.executionCtx, userId, { kind: "link-changed" });
         return getBaseResponse({
             success: true,
             status: 200,
@@ -990,6 +991,7 @@ daemonLog.post("/share", async (c) => {
         sessionId,
         now,
     );
+    notifyInBackground(c.executionCtx, userId, { kind: "link-changed" });
     return getBaseResponse({
         success: true,
         status: 200,
@@ -1019,6 +1021,7 @@ daemonLog.delete("/share", async (c) => {
     await d1Run("DELETE FROM device_cursor WHERE user_id = ? AND session_id = ?", userId, sessionId);
     await d1Run("DELETE FROM sessions_meta WHERE user_id = ? AND id = ?", userId, sessionId);
     await d1Run("DELETE FROM pending_approvals WHERE user_id = ? AND session_id = ?", userId, sessionId);
+    notifyInBackground(c.executionCtx, userId, { kind: "link-changed" });
     return getBaseResponse({ success: true, status: 200, data: { sessionId, shared: false } });
 });
 
@@ -1056,6 +1059,7 @@ daemonLog.post("/link", async (c) => {
         deviceId,
         Date.now(),
     );
+    notifyInBackground(c.executionCtx, userId, { kind: "link-changed" });
     return getBaseResponse({ success: true, status: 200, data: { sessionId, linked: true } });
 });
 
@@ -1072,6 +1076,7 @@ daemonLog.delete("/link", async (c) => {
         deviceId,
         sessionId,
     );
+    notifyInBackground(c.executionCtx, userId, { kind: "link-changed" });
     return getBaseResponse({ success: true, status: 200, data: { sessionId, linked: false } });
 });
 

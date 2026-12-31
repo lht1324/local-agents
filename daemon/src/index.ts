@@ -1463,6 +1463,11 @@ async function onRun(): Promise<void> {
             scheduleSharedSync("ws");
             return;
         }
+        if (event.kind === "link-changed") {
+            invalidateSharedCache();
+            scheduleSharedSync("link");
+            return;
+        }
         if (event.kind === "command") {
             void pollCommands().catch(() => undefined);
             return;
