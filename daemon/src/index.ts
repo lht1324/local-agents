@@ -704,17 +704,17 @@ async function onApprove(): Promise<void> {
         console.log("\nVerify this code matches on the new PC:");
         console.log(`    ${linkRequestSas(request)}\n`);
         console.log("↑/↓ move · enter select · esc cancel");
-        const picked = await radioPick(["Approve", "Cancel"], 1);
+        const picked = await radioPick(["Approve", "Reject", "Later"], 2);
         if (picked !== 0) {
             if (picked === 1) {
                 try {
                     await cancelLinkRequest(request.requestId);
-                    console.log("Canceled.");
+                    console.log("Rejected.");
                 } catch (error) {
-                    console.log(`Cancel failed: ${error instanceof Error ? error.message : String(error)}`);
+                    console.log(`Reject failed: ${error instanceof Error ? error.message : String(error)}`);
                 }
             } else {
-                console.log("Skipped.");
+                console.log("Left pending.");
             }
             continue;
         }
