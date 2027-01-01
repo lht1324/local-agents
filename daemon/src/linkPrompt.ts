@@ -22,17 +22,23 @@ const active = new Map<string, DialogState>();
 let polling = false;
 let stopped = false;
 
+function closeDialog(state: DialogState): void {
+    state.closed = true;
+    if (state.child) {
+        try {
+            // SIGTERM은 데스크톱 환경에 따라 창이 잠시/계속 남을 수 있다.
+            // 서비스 재시작 중 같은 요청으로 창이 중복되지 않게 즉시 종료한다.
+            state.child.kill("SIGKILL");
+        } catch {
+            // 이미 종료됨
+        }
+    }
+}
+
 export function shutdownLinkPrompts(): void {
     stopped = true;
     for (const state of active.values()) {
-        state.closed = true;
-        if (state.child) {
-            try {
-                state.child.kill();
-            } catch {
-                // 이미 종료됨
-            }
-        }
+        closeDialog(state);
     }
     active.clear();
 }
@@ -46,14 +52,7 @@ export async function pollLinkPrompts(): Promise<void> {
         const requests = await listPendingLinkRequests();
         if (requests.length === 0) {
             for (const [requestId, state] of active) {
-                state.closed = true;
-                if (state.child) {
-                    try {
-                        state.child.kill();
-                    } catch {
-                        // 이미 종료됨
-                    }
-                }
+                closeDialog(state);
                 active.delete(requestId);
             }
             return;
@@ -65,14 +64,7 @@ export async function pollLinkPrompts(): Promise<void> {
         const pendingIds = new Set(requests.map((request) => request.requestId));
         for (const [requestId, state] of active) {
             if (!pendingIds.has(requestId)) {
-                state.closed = true;
-                if (state.child) {
-                    try {
-                        state.child.kill();
-                    } catch {
-                        // 이미 종료됨
-                    }
-                }
+                closeDialog(state);
                 active.delete(requestId);
             }
         }
