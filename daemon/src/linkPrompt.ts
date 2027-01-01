@@ -117,7 +117,11 @@ function finish(state: DialogState, request: LinkRequestRow, approved: boolean, 
             });
     } else {
         void cancelLinkRequest(request.requestId).catch((error: unknown) => {
-            console.error(`link cancel failed: ${error instanceof Error ? error.message : String(error)}`);
+            const message = error instanceof Error ? error.message : String(error);
+            if (/\b409\b/.test(message) || message.includes("request is not pending")) {
+                return;
+            }
+            console.error(`link cancel failed: ${message}`);
         });
     }
 }

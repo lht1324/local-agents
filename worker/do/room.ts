@@ -86,7 +86,8 @@ export class NotificationRoom implements DurableObject {
         let delivered = 0;
         for (const ws of this.ctx.getWebSockets()) {
             // 신호를 만든 기기에는 돌려보내지 않는다 (자기 쓰기를 다시 받을 이유가 없다).
-            if (event.from) {
+            // 단 링크 요청 해소는 CLI가 처리했을 때 같은 기기의 데몬이 열린 승인 창을 닫아야 하므로 보낸다.
+            if (event.from && event.kind !== "link-resolved") {
                 const attached = ws.deserializeAttachment() as Attachment | null;
                 if (attached?.deviceId === event.from) {
                     continue;
