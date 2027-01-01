@@ -637,7 +637,6 @@ async function onLink(arg?: string, dirArg?: string): Promise<void> {
         }
 
         try {
-            await linkSession(sessionId);
             const result = await downloadSession(
                 sessionId,
                 null,
@@ -647,6 +646,9 @@ async function onLink(arg?: string, dirArg?: string): Promise<void> {
                 share.encryptionMode === "private" ? privateShareRef(share) : undefined,
             );
             process.stdout.write("\n");
+            // 다운로드·커서 갱신 뒤에 링크한다. 먼저 링크하면 같은 기기의 데몬이
+            // link-changed를 받아 전체 세션을 CLI와 동시에 중복 다운로드한다.
+            await linkSession(sessionId);
             // 이미 이 PC에 있던 세션이어도 고른 폴더로 프로젝트를 다시 맞춘다.
             setSessionProject(sessionId, directory);
             linked.push({ title, id: sessionId, directory, applied: result.applied });
