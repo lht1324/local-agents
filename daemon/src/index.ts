@@ -41,6 +41,7 @@ import {
     listShares,
     notifyLinkFinished,
     removeSharedSession,
+    remoteVersion,
     shareSession,
     syncShared,
     uploadSession,
@@ -55,6 +56,7 @@ import {
     countAll,
     countNewer,
     findLocalDirByRemote,
+    latestOf,
     localRoleCounts,
     repoForDirectory,
     readSessionState,
@@ -638,21 +640,32 @@ async function onLink(arg?: string, dirArg?: string): Promise<void> {
         }
 
         try {
-            const result = await downloadSession(
-                sessionId,
-                null,
-                1_000,
-                (done, total) => putCount(`${position}linking ${sessionId.slice(0, 12)}`, done, total),
-                directory,
-                share.encryptionMode === "private" ? privateShareRef(share) : undefined,
-            );
-            process.stdout.write("\n");
-            // 다운로드·커서 갱신 뒤에 링크한다. 먼저 링크하면 같은 기기의 데몬이
-            // link-changed를 받아 전체 세션을 CLI와 동시에 중복 다운로드한다.
-            await linkSession(sessionId);
-            // 이미 이 PC에 있던 세션이어도 고른 폴더로 프로젝트를 다시 맞춘다.
-            setSessionProject(sessionId, directory);
-            linked.push({ title, id: sessionId, directory, applied: result.applied });
+            const localLatest = sessionExists(sessionId) ? latestOf(sessionId) : null;
+            const remote = localLatest ? await remoteVersion(sessionId).catch(() => null) : null;
+            if (localLatest && remote?.id === localLatest.id) {
+                console.log(`  Already up to date (latest ${localLatest.id.slice(0, 12)}). Skipping download.`);
+                await linkSession(sessionId, {
+                    downCursor: { timeCreated: localLatest.at, id: localLatest.id },
+                });
+                setSessionProject(sessionId, directory);
+                linked.push({ title, id: sessionId, directory, applied: 0 });
+            } else {
+                const result = await downloadSession(
+                    sessionId,
+                    null,
+                    1_000,
+                    (done, total) => putCount(`${position}linking ${sessionId.slice(0, 12)}`, done, total),
+                    directory,
+                    share.encryptionMode === "private" ? privateShareRef(share) : undefined,
+                );
+                process.stdout.write("\n");
+                // 다운로드·커서 갱신 뒤에 링크한다. 먼저 링크하면 같은 기기의 데몬이
+                // link-changed를 받아 전체 세션을 CLI와 동시에 중복 다운로드한다.
+                await linkSession(sessionId);
+                // 이미 이 PC에 있던 세션이어도 고른 폴더로 프로젝트를 다시 맞춘다.
+                setSessionProject(sessionId, directory);
+                linked.push({ title, id: sessionId, directory, applied: result.applied });
+            }
         } catch (error) {
             process.stdout.write("\n");
             const message = error instanceof Error ? error.message : String(error);

@@ -1029,7 +1029,7 @@ daemonLog.delete("/share", async (c) => {
 daemonLog.post("/link", async (c) => {
     const userId = c.get("userId");
     const deviceId = c.get("deviceId");
-    let body: { sessionId?: unknown };
+    let body: { sessionId?: unknown; downCursor?: unknown };
     try {
         body = (await c.req.json()) as typeof body;
     } catch {
@@ -1038,6 +1038,22 @@ daemonLog.post("/link", async (c) => {
     const sessionId = str(body.sessionId);
     if (!sessionId) {
         return getBaseResponse({ success: false, status: 400, error: "sessionId is required" });
+    }
+    let downCursor: { timeCreated: number; id: string } | null = null;
+    if (body.downCursor !== undefined) {
+        const row =
+            body.downCursor && typeof body.downCursor === "object"
+                ? (body.downCursor as Record<string, unknown>)
+                : null;
+        const timeCreated =
+            row && typeof row.timeCreated === "number" && Number.isSafeInteger(row.timeCreated) && row.timeCreated > 0
+                ? row.timeCreated
+                : null;
+        const id = row ? str(row.id) : null;
+        if (!row || timeCreated === null || !id) {
+            return getBaseResponse({ success: false, status: 400, error: "invalid downCursor" });
+        }
+        downCursor = { timeCreated, id };
     }
     const share = await getShareMeta(userId, sessionId);
     if (!share) {
@@ -1051,14 +1067,34 @@ daemonLog.post("/link", async (c) => {
             return getBaseResponse({ success: false, status: 403, error: "device is not approved for private sessions" });
         }
     }
+    const now = Date.now();
     await d1Run(
         `INSERT INTO session_link (user_id, session_id, device_id, linked_at) VALUES (?, ?, ?, ?)
          ON CONFLICT(user_id, session_id, device_id) DO UPDATE SET linked_at = excluded.linked_at`,
         userId,
         sessionId,
         deviceId,
-        Date.now(),
+        now,
     );
+    if (downCursor) {
+        await d1Run(
+            `INSERT INTO device_cursor
+                (user_id, device_id, session_id, share_id, down_time_created, down_message_id, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(user_id, device_id, session_id) DO UPDATE SET
+                share_id = excluded.share_id,
+                down_time_created = excluded.down_time_created,
+                down_message_id = excluded.down_message_id,
+                updated_at = excluded.updated_at`,
+            userId,
+            deviceId,
+            sessionId,
+            share.encryptionMode === "private" ? share.shareId : null,
+            downCursor.timeCreated,
+            downCursor.id,
+            now,
+        );
+    }
     notifyInBackground(c.executionCtx, userId, { kind: "link-changed" });
     return getBaseResponse({ success: true, status: 200, data: { sessionId, linked: true } });
 });

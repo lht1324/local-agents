@@ -214,8 +214,15 @@ export async function shareSession(
     return body.data ?? {};
 }
 
-export async function linkSession(sessionId: string): Promise<void> {
-    await cloudPost("/api/daemon/session-messages/link", { sessionId });
+export async function linkSession(
+    sessionId: string,
+    options?: { downCursor?: { timeCreated: number; id: string } },
+): Promise<void> {
+    const payload: Record<string, unknown> = { sessionId };
+    if (options?.downCursor) {
+        payload.downCursor = options.downCursor;
+    }
+    await cloudPost("/api/daemon/session-messages/link", payload);
     sharedCache = null;
 }
 
