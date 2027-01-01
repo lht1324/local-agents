@@ -219,6 +219,10 @@ export async function linkSession(sessionId: string): Promise<void> {
     sharedCache = null;
 }
 
+export async function notifyLinkFinished(): Promise<void> {
+    await cloudPost("/api/daemon/session-messages/link-complete", {});
+}
+
 export async function removeSharedSession(sessionId: string): Promise<void> {
     await cloudDelete(`/api/daemon/session-messages/share?sessionId=${encodeURIComponent(sessionId)}`);
     sharedCache = null;

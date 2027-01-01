@@ -8,7 +8,7 @@
 // hibernation이 걸리면 소켓은 플랫폼이 보관하고, 메시지가 올 때만 객체가 깨어난다.
 
 export interface NotifyEvent {
-    kind: "command" | "log" | "link-request" | "link-resolved" | "link-changed";
+    kind: "command" | "log" | "link-request" | "link-resolved" | "link-changed" | "link-finished";
     tabId?: string;
     /** 메시지/기준점 id. 내용이 아니라 포인터만 보낸다. */
     id?: string;
@@ -87,7 +87,8 @@ export class NotificationRoom implements DurableObject {
         for (const ws of this.ctx.getWebSockets()) {
             // 신호를 만든 기기에는 돌려보내지 않는다 (자기 쓰기를 다시 받을 이유가 없다).
             // 단 링크 요청 해소는 CLI가 처리했을 때 같은 기기의 데몬이 열린 승인 창을 닫아야 하므로 보낸다.
-            if (event.from && event.kind !== "link-resolved") {
+            // link-finished도 link를 실행한 기기의 데몬이 OpenCode를 자동 재시작해야 하므로 보낸다.
+            if (event.from && event.kind !== "link-resolved" && event.kind !== "link-finished") {
                 const attached = ws.deserializeAttachment() as Attachment | null;
                 if (attached?.deviceId === event.from) {
                     continue;

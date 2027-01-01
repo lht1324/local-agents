@@ -1063,6 +1063,18 @@ daemonLog.post("/link", async (c) => {
     return getBaseResponse({ success: true, status: 200, data: { sessionId, linked: true } });
 });
 
+// CLI link가 선택한 세션들을 모두 연동·다운로드한 뒤 호출한다.
+// 같은 기기의 데몬이 OpenCode를 자동 재시작할 수 있게 알린다.
+daemonLog.post("/link-complete", async (c) => {
+    const userId = c.get("userId");
+    const deviceId = c.get("deviceId");
+    notifyInBackground(c.executionCtx, userId, {
+        kind: "link-finished",
+        from: deviceId,
+    });
+    return getBaseResponse({ success: true, status: 200, data: { notified: true } });
+});
+
 daemonLog.delete("/link", async (c) => {
     const userId = c.get("userId");
     const deviceId = c.get("deviceId");

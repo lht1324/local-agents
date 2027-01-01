@@ -39,6 +39,7 @@ import {
     linkSession,
     listShared,
     listShares,
+    notifyLinkFinished,
     removeSharedSession,
     shareSession,
     syncShared,
@@ -46,7 +47,7 @@ import {
     type ShareInfo,
 } from "./rawsync";
 import { queueNotice } from "./notice";
-import { queueRestartPrompt, shutdownPrompts } from "./appPrompt";
+import { autoRestartOpenCode, queueRestartPrompt, shutdownPrompts } from "./appPrompt";
 import { pollLinkPrompts, shutdownLinkPrompts } from "./linkPrompt";
 import { checkboxPick, radioPick } from "./pick";
 import {
@@ -689,7 +690,12 @@ async function onLink(arg?: string, dirArg?: string): Promise<void> {
     }
     const service = ensureService();
     console.log(service.message);
-    console.log("open the session in OpenCode. if it is not listed, reopen the app.");
+    try {
+        await notifyLinkFinished();
+        console.log("OpenCode will restart automatically if it is running.");
+    } catch {
+        console.log("open the session in OpenCode. if it is not listed, reopen the app.");
+    }
 }
 
 async function onApprove(): Promise<void> {
@@ -1457,6 +1463,16 @@ async function onRun(): Promise<void> {
     }
     // 공유 세션 raw 동기화. 이벤트가 몰리면 400ms 안에서 한 번만 실행한다.
     let sharedSyncTimer: ReturnType<typeof setTimeout> | null = null;
+    let linkRestartTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleLinkRestart = (): void => {
+        if (linkRestartTimer) {
+            clearTimeout(linkRestartTimer);
+        }
+        linkRestartTimer = setTimeout(() => {
+            linkRestartTimer = null;
+            autoRestartOpenCode();
+        }, 1_500);
+    };
     // 프로세스 시작 후 첫 동기화에서 최근 200행을 복구한다.
     let repairPending = true;
     const scheduleSharedSync = (reason: string): void => {
@@ -1489,6 +1505,15 @@ async function onRun(): Promise<void> {
         if (event.kind === "link-changed") {
             invalidateSharedCache();
             scheduleSharedSync("link");
+            return;
+        }
+        if (event.kind === "link-finished") {
+            invalidateSharedCache();
+            scheduleSharedSync("link");
+            const state = readState();
+            if (state?.deviceId && event.from === state.deviceId) {
+                scheduleLinkRestart();
+            }
             return;
         }
         if (event.kind === "command") {
@@ -1560,6 +1585,9 @@ async function onRun(): Promise<void> {
     shutdownLinkPrompts();
     if (sharedSyncTimer) {
         clearTimeout(sharedSyncTimer);
+    }
+    if (linkRestartTimer) {
+        clearTimeout(linkRestartTimer);
     }
     try {
         await onHeartbeat();

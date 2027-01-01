@@ -58,6 +58,21 @@ export function queueRestartPrompt(messages: number): void {
     timer = setTimeout(flush, DEBOUNCE_MS);
 }
 
+// link/recover 완료 직후 OpenCode가 떠 있으면 질문 없이 재시작한다.
+export function autoRestartOpenCode(): void {
+    appInfo((info) => {
+        if (!info) {
+            console.log("auto restart skipped: app is not running");
+            return;
+        }
+        if (promptOpen) {
+            shutdownPrompts();
+        }
+        console.log("app restart requested (link)");
+        restartApp();
+    });
+}
+
 function flush(): void {
     if (!pending || promptOpen) {
         return;
