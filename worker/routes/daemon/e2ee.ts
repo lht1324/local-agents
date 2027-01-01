@@ -599,16 +599,33 @@ e2ee.post("/link-requests/:id/cancel", async (c) => {
     const userId = c.get("userId");
     const deviceId = c.get("deviceId");
     const requestId = c.req.param("id");
+    const request = await d1First<{ newDeviceId: string; status: string }>(
+        `SELECT new_device_id AS newDeviceId, status
+         FROM device_link_requests
+         WHERE request_id = ? AND user_id = ?
+         LIMIT 1`,
+        requestId,
+        userId,
+    );
+    if (!request) {
+        return getBaseResponse({ success: false, status: 404, error: "link request not found" });
+    }
+    const requester = request.newDeviceId === deviceId;
+    if (!requester && !(await isActiveDevice(userId, deviceId))) {
+        return getBaseResponse({ success: false, status: 403, error: "active device required" });
+    }
+    if (request.status !== "pending") {
+        return getBaseResponse({ success: false, status: 409, error: "request is not pending" });
+    }
     const now = Date.now();
     const updated = await d1All<{ requestId: string }>(
         `UPDATE device_link_requests
          SET status = 'cancelled', resolved_at = ?
-         WHERE request_id = ? AND user_id = ? AND new_device_id = ? AND status = 'pending'
+         WHERE request_id = ? AND user_id = ? AND status = 'pending'
          RETURNING request_id AS requestId`,
         now,
         requestId,
         userId,
-        deviceId,
     );
     if (updated.length === 0) {
         return getBaseResponse({ success: false, status: 409, error: "request is not pending" });

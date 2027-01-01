@@ -116,7 +116,9 @@ function finish(state: DialogState, request: LinkRequestRow, approved: boolean, 
                 console.error(`link approval failed: ${error instanceof Error ? error.message : String(error)}`);
             });
     } else {
-        void cancelLinkRequest(request.requestId).catch(() => undefined);
+        void cancelLinkRequest(request.requestId).catch((error: unknown) => {
+            console.error(`link cancel failed: ${error instanceof Error ? error.message : String(error)}`);
+        });
     }
 }
 

@@ -706,7 +706,16 @@ async function onApprove(): Promise<void> {
         console.log("↑/↓ move · enter select · esc cancel");
         const picked = await radioPick(["Approve", "Cancel"], 1);
         if (picked !== 0) {
-            console.log("Skipped.");
+            if (picked === 1) {
+                try {
+                    await cancelLinkRequest(request.requestId);
+                    console.log("Canceled.");
+                } catch (error) {
+                    console.log(`Cancel failed: ${error instanceof Error ? error.message : String(error)}`);
+                }
+            } else {
+                console.log("Skipped.");
+            }
             continue;
         }
         try {
